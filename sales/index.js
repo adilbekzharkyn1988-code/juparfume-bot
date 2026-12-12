@@ -6,7 +6,7 @@
 //  3. tells the manager in WhatsApp to check the payment when the client says they paid.
 const { log, warn, normalizePhone, digitsFromJid, money, sleep } = require("./util");
 const catalog = require("./catalog");
-const { fetchLeads } = require("./leads");
+const { fetchLeads, updateLead } = require("./leads");
 const gemini = require("./gemini");
 const claude = require("./claude");
 
@@ -55,6 +55,16 @@ async function notifyManager(text) {
         await send(`${manager}@s.whatsapp.net`, text);
     } catch (e) {
         warn("manager message failed:", e.message);
+    }
+}
+
+async function writeSheet(c, fields) {
+    try {
+        await updateLead(c.orderId, fields);
+        log(`order ${c.orderId}: sheet updated (${Object.keys(fields).join(", ")})`);
+    } catch (e) {
+        warn(`order ${c.orderId}: sheet update failed:`, e.message);
+        await notifyManager(`⚠️ Не удалось обновить заявку ${c.orderId} в таблице (${e.message}). Поправьте вручную: ${JSON.stringify(fields)}`);
     }
 }
 
@@ -213,7 +223,15 @@ async function handleIncoming(c, replyJid, text) {
             c.changed = priced;
             reply += `\n\n*Новый состав заказа ${c.orderId}:*\n${priced.lines.map((l) => `• ${l.text} — ${money(l.sum)}`).join("\n")}\n*Итого: ${money(priced.total)}*`;
             if (kaspi) reply += `\n\nОплата по ссылке Kaspi:\n${kaspi}\nУкажите сумму ${money(priced.total)}.`;
-            await notifyManager(`✏️ Клиент изменил заказ\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nБыло: ${c.items} — ${money(c.total)}\nСтало: ${priced.lines.map((l) => l.text).join("; ")} — ${money(priced.total)}`);
+            const prevItems = c.prevChanged ? c.prevChanged.lines.map((l) => `${l.text} — ${money(l.sum)}`).join("; ") : c.items;
+            const prevTotal = c.prevChanged ? c.prevChanged.total : c.total;
+            c.prevChanged = priced;
+            await notifyManager(`✏️ Клиент изменил заказ\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nБыло: ${prevItems} (итого ${money(prevTotal)})\nСтало: ${priced.lines.map((l) => `${l.text} — ${money(l.sum)}`).join("; ")} (итого ${money(priced.total)})`);
+            await writeSheet(c, {
+                items: priced.lines.map((l) => `${l.text} — ${l.sum} ₸`).join("; "),
+                total: priced.total,
+                commentAppend: `Изменено клиентом в WhatsApp. Было: ${prevItems} (итого ${money(prevTotal)})`,
+            });
         } else {
             warn(`order ${c.orderId}: model proposed items that are not in the catalog`, JSON.stringify(out.items));
         }
@@ -230,11 +248,17 @@ async function handleIncoming(c, replyJid, text) {
     const composition = c.changed ? c.changed.lines.map((l) => l.text).join("; ") : c.items;
     if (out.event === "paid" && c.status !== "paid_reported") {
         c.status = "paid_reported";
+        await writeSheet(c, { status: "клиент сообщил об оплате — проверить Kaspi" });
         await notifyManager(`💳 Проверьте оплату в Kaspi\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nСостав: ${composition}\nСообщение клиента: «${text.slice(0, 300)}»`);
     } else if (out.event === "declined" && c.status !== "declined") {
         c.status = "declined";
+        await writeSheet(c, { status: `отказ: ${String(out.reason || text).slice(0, 150)}` });
         await notifyManager(`❌ Клиент отказался от заказа\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nПричина: ${out.reason || text.slice(0, 300)}`);
     } else if (out.event === "handoff") {
+        if (c.status !== "handoff") {
+            c.status = "handoff";
+            await writeSheet(c, { status: "нужен менеджер (WhatsApp)" });
+        }
         await notifyManager(`🙋 Клиенту нужен менеджер\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nВопрос: ${out.reason || text.slice(0, 500)}`);
     }
 }

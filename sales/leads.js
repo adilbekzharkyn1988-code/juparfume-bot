@@ -34,3 +34,21 @@ async function fetchLeads() {
 }
 
 module.exports = { fetchLeads };
+
+/** Updates this order's row (only items/total/status/comment) via mode "bot_update". */
+async function updateLead(id, fields) {
+    const url = process.env.LEADS_ENDPOINT;
+    const secret = process.env.LEADS_BOT_SECRET;
+    if (!url || !secret) throw new Error("LEADS_ENDPOINT / LEADS_BOT_SECRET are not set");
+    const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ mode: "bot_update", secret, id, ...fields }),
+        redirect: "follow",
+        signal: AbortSignal.timeout(30_000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!data || !data.ok) throw new Error((data && data.error) || `bad response (HTTP ${res.status})`);
+}
+
+module.exports.updateLead = updateLead;

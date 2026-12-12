@@ -71,17 +71,11 @@ async function notifyManager(text) {
 async function writeSheet(c, fields) {
     try {
         await updateLead(c.orderId, fields);
-        log(`order ${c.orderId}: sheet updated (${Object.keys(fields).filter((k) => k !== "telegram").join(", ")})`);
+        log(`order ${c.orderId}: sheet updated (${Object.keys(fields).join(", ")})`);
     } catch (e) {
         warn(`order ${c.orderId}: sheet update failed:`, e.message);
-        await notifyManager(`⚠️ Не удалось обновить заявку ${c.orderId} в таблице (${e.message}). Поправьте вручную: ${JSON.stringify({ ...fields, telegram: undefined })}`);
+        await notifyManager(`⚠️ Не удалось обновить заявку ${c.orderId} в таблице (${e.message}). Поправьте вручную: ${JSON.stringify(fields)}`);
     }
-}
-
-/** Event for the team: row in the sheet (+ Telegram via Apps Script) and a WhatsApp message to the manager. */
-async function report(c, fields, text) {
-    await writeSheet(c, { ...fields, telegram: `[WhatsApp-бот] ${text}` });
-    await notifyManager(text);
 }
 
 const itemsLines = (itemsText) =>
@@ -245,15 +239,12 @@ async function handleIncoming(c, replyJid, text) {
             const prevItems = c.prevChanged ? c.prevChanged.lines.map((l) => `${l.text} — ${money(l.sum)}`).join("; ") : c.items;
             const prevTotal = c.prevChanged ? c.prevChanged.total : c.total;
             c.prevChanged = priced;
-            await report(
-                c,
-                {
+            await notifyManager(`✏️ Клиент изменил заказ\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nБыло: ${prevItems} (итого ${money(prevTotal)})\nСтало: ${priced.lines.map((l) => `${l.text} — ${money(l.sum)}`).join("; ")} (итого ${money(priced.total)})`);
+            await writeSheet(c, {
                 items: priced.lines.map((l) => `${l.text} — ${l.sum} ₸`).join("; "),
                 total: priced.total,
                 commentAppend: `Изменено клиентом в WhatsApp. Было: ${prevItems} (итого ${money(prevTotal)})`,
-            },
-                `✏️ Клиент изменил заказ\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nБыло: ${prevItems} (итого ${money(prevTotal)})\nСтало: ${priced.lines.map((l) => `${l.text} — ${money(l.sum)}`).join("; ")} (итого ${money(priced.total)})`
-            );
+            });
         } else {
             warn(`order ${c.orderId}: model proposed items that are not in the catalog`, JSON.stringify(out.items));
         }
@@ -270,18 +261,18 @@ async function handleIncoming(c, replyJid, text) {
     const composition = c.changed ? c.changed.lines.map((l) => l.text).join("; ") : c.items;
     if (out.event === "paid" && c.status !== "paid_reported") {
         c.status = "paid_reported";
-        await report(c, { status: "клиент сообщил об оплате — проверить Kaspi" }, `💳 Проверьте оплату в Kaspi\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nСостав: ${composition}\nСообщение клиента: «${text.slice(0, 300)}»`);
+        await writeSheet(c, { status: "клиент сообщил об оплате — проверить Kaspi" });
+        await notifyManager(`💳 Проверьте оплату в Kaspi\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nСостав: ${composition}\nСообщение клиента: «${text.slice(0, 300)}»`);
     } else if (out.event === "declined" && c.status !== "declined") {
         c.status = "declined";
-        await report(c, { status: `отказ: ${String(out.reason || text).slice(0, 150)}` }, `❌ Клиент отказался от заказа\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nПричина: ${out.reason || text.slice(0, 300)}`);
+        await writeSheet(c, { status: `отказ: ${String(out.reason || text).slice(0, 150)}` });
+        await notifyManager(`❌ Клиент отказался от заказа\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nПричина: ${out.reason || text.slice(0, 300)}`);
     } else if (out.event === "handoff") {
-        const handoffText = `🙋 Клиенту нужен менеджер\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nВопрос: ${out.reason || text.slice(0, 500)}`;
         if (c.status !== "handoff") {
             c.status = "handoff";
-            await report(c, { status: "нужен менеджер (WhatsApp)" }, handoffText);
-        } else {
-            await notifyManager(handoffText);
+            await writeSheet(c, { status: "нужен менеджер (WhatsApp)" });
         }
+        await notifyManager(`🙋 Клиенту нужен менеджер\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nВопрос: ${out.reason || text.slice(0, 500)}`);
     }
 }
 
@@ -384,7 +375,8 @@ async function sweepExpired() {
         if (c.status !== "awaiting" || isOpen(c, now)) continue;
         c.status = "expired";
         log(`order ${c.orderId}: session closed without payment`);
-        await report(c, { status: "не оплачен — бот закрыл диалог, связаться с клиентом" }, `⏰ Заказ не оплачен, бот закрыл диалог\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(c.changed ? c.changed.total : c.total)}\n${c.lastClientAt ? "Клиент переписывался с ботом, но не оплатил." : "Клиент не ответил на сообщение бота."}\nСвяжитесь с клиентом лично.`);
+        await writeSheet(c, { status: "не оплачен — бот закрыл диалог, связаться с клиентом" });
+        await notifyManager(`⏰ Заказ не оплачен, бот закрыл диалог\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(c.changed ? c.changed.total : c.total)}\n${c.lastClientAt ? "Клиент переписывался с ботом, но не оплатил." : "Клиент не ответил на сообщение бота."}\nСвяжитесь с клиентом лично.`);
     }
 }
 

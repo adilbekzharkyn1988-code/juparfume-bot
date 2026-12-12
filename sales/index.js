@@ -1,0 +1,328 @@
+// JUPARFUME sales assistant:
+//  1. watches new orders in the Google Sheet and writes to the client in WhatsApp
+//     (order confirmation + Kaspi payment link);
+//  2. answers the client with Gemini: finds out doubts, budget, favourite scents and
+//     suggests fragrances from the catalog (no discounts);
+//  3. tells the manager in WhatsApp to check the payment when the client says they paid.
+const { log, warn, normalizePhone, digitsFromJid, money, sleep } = require("./util");
+const catalog = require("./catalog");
+const { fetchLeads } = require("./leads");
+const gemini = require("./gemini");
+
+const POLL_MS = 60 * 1000;
+const MAX_AI_TURNS = 40; // per client, protects the free Gemini quota
+const MAX_HISTORY = 30;
+
+const seen = new Set(); // order ids already known
+const chats = new Map(); // client phone digits -> conversation
+const queues = new Map(); // phone -> Promise (one reply at a time per client)
+let lastLeads = [];
+let attachedSock = null;
+
+const cfg = () => ({
+    kaspi: process.env.KASPI_PAY_LINK || "",
+    manager: normalizePhone(process.env.MANAGER_NUMBER || ""),
+    startAt: Date.parse(process.env.SALES_START_AT || "") || 0,
+});
+
+const sock = () => (global.sock && global.sock.user ? global.sock : null);
+
+async function send(jid, text) {
+    const s = sock();
+    if (!s) throw new Error("WhatsApp is not connected");
+    await s.sendMessage(jid, { text });
+}
+
+async function notifyManager(text) {
+    const { manager } = cfg();
+    if (!manager) return warn("MANAGER_NUMBER is not set, manager message skipped");
+    try {
+        await send(`${manager}@s.whatsapp.net`, text);
+    } catch (e) {
+        warn("manager message failed:", e.message);
+    }
+}
+
+const itemsLines = (itemsText) =>
+    String(itemsText || "")
+        .split(/;\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => `• ${s}`)
+        .join("\n");
+
+function firstMessage(c) {
+    const { kaspi } = cfg();
+    const hello = c.name ? `Здравствуйте, ${c.name}! 👋` : "Здравствуйте! 👋";
+    return [
+        `${hello} Это JUPARFUME — вы оформили заказ на сайте juparfume.kz.`,
+        "",
+        `*Заказ ${c.orderId}*`,
+        itemsLines(c.items),
+        `*Итого: ${money(c.total)}*`,
+        "",
+        kaspi ? `Оплатить можно по ссылке Kaspi:\n${kaspi}\nУкажите сумму ${money(c.total)}.` : "Ссылку на оплату пришлёт менеджер.",
+        "После оплаты напишите сюда «оплатил(а)» — менеджер проверит поступление.",
+        "",
+        "Если есть вопросы по аромату или хотите что-то поменять — пишите, помогу подобрать 🙂",
+    ].join("\n");
+}
+
+function systemPrompt(c) {
+    return `Ты — консультант магазина нишевой парфюмерии JUPARFUME (Алматы, доставка по Казахстану). Магазин продаёт оригинальные ароматы на распив: 5 мл и 10 мл.
+Клиент оставил заказ на сайте, тебе нужно помочь ему оплатить его. Ты пишешь клиенту в WhatsApp.
+
+ЗАКАЗ КЛИЕНТА
+Номер: ${c.orderId}
+Имя: ${c.name || "не указано"}
+Состав: ${c.items}
+Сумма к оплате: ${c.total} ₸
+${c.changed ? `Клиент уже согласовал новый состав: ${c.changed.lines.map((l) => l.text).join("; ")}, сумма ${c.changed.total} ₸.` : ""}
+Ссылка на оплату Kaspi уже отправлена клиенту. Оплата — по общей ссылке Kaspi, сумму клиент вводит сам. Оплату проверяет менеджер вручную.
+
+КАК ОТВЕЧАТЬ
+- Коротко: 1–4 предложения. Дружелюбно, без давления, на «вы». На языке клиента (русский или казахский).
+- Форматирование WhatsApp: можно *жирный*, без заголовков и таблиц.
+- Если клиент сомневается или не платит: вежливо узнай причину. Затем узнай бюджет и какими ароматами он пользуется или какие ему нравятся. По ответам предложи 1–3 варианта ТОЛЬКО из каталога ниже, которые в наличии, с объёмом 5 или 10 мл и ценой из каталога. Можно предложить 5 мл вместо 10 мл, если дорого. Объясняй выбор нотами и характером аромата.
+- НИКАКИХ скидок, акций, промокодов, подарков, бесплатной доставки, рассрочки. Если просят скидку — цены фиксированные, но можно подобрать вариант дешевле.
+- Не выдумывай сроки и стоимость доставки, наличие, состав аромата сверх каталога. Если не знаешь — скажи, что уточнит менеджер, и поставь event "handoff".
+- НИКОГДА не говори, что оплата получена или заказ подтверждён.
+
+ПОЛЕ event
+- "paid" — клиент пишет, что оплатил. Ответ: поблагодари, менеджер проверит поступление и свяжется.
+- "changed" — клиент согласился на новый состав заказа. В items — ПОЛНЫЙ новый состав (slug из каталога, ml 5 или 10, qty). Итоговую сумму сам не пиши — система добавит её и ссылку на оплату.
+- "declined" — клиент окончательно отказался. В reason — причина кратко.
+- "handoff" — нужен живой менеджер: жалоба, вопрос не о заказе и не об ароматах, доставка, возврат, просьба позвать человека. В reason — что спросил клиент.
+- "none" — во всех остальных случаях.
+- pay_link: true, если клиент просит ссылку на оплату или готов оплатить сейчас.
+
+КАТАЛОГ (slug | название | цены | наличие | описание)
+${catalog.forPrompt()}`;
+}
+
+function textOf(msg) {
+    const m = msg.message || {};
+    const inner = m.ephemeralMessage?.message || m.viewOnceMessage?.message || m;
+    return (
+        inner.conversation ||
+        inner.extendedTextMessage?.text ||
+        inner.imageMessage?.caption ||
+        inner.videoMessage?.caption ||
+        ""
+    ).trim();
+}
+
+async function phoneOf(s, key) {
+    const jid = key.remoteJid || "";
+    let pn = digitsFromJid(jid) || digitsFromJid(key.remoteJidAlt) || digitsFromJid(key.senderPn);
+    if (!pn && jid.endsWith("@lid")) {
+        try {
+            pn = digitsFromJid(await s.signalRepository?.lidMapping?.getPNForLID?.(jid));
+        } catch (_) {}
+    }
+    return pn;
+}
+
+/** Conversation for a client who writes to us; recovers it from the sheet after a restart. */
+function findChat(pn) {
+    if (chats.has(pn)) return chats.get(pn);
+    const { startAt } = cfg();
+    const lead = lastLeads
+        .filter((l) => l.phone === pn && l.createdAt >= startAt && Date.now() - l.createdAt < 7 * 864e5)
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+    if (!lead) return null;
+    const c = newChat(lead);
+    c.history.push({ role: "model", text: firstMessage(c) });
+    chats.set(pn, c);
+    return c;
+}
+
+function newChat(lead) {
+    return {
+        orderId: lead.id,
+        name: lead.name,
+        phone: lead.phone,
+        items: lead.items,
+        total: lead.total,
+        jid: `${lead.phone}@s.whatsapp.net`,
+        history: [],
+        turns: 0,
+        changed: null,
+        status: "awaiting",
+    };
+}
+
+async function handleIncoming(c, replyJid, text) {
+    if (!text) {
+        await send(replyJid, "Пожалуйста, напишите текстом — так я быстрее помогу 🙂");
+        return;
+    }
+    c.history.push({ role: "user", text });
+    c.history = c.history.slice(-MAX_HISTORY);
+    if (c.history[0] && c.history[0].role !== "user") c.history.unshift({ role: "user", text: "(клиент оформил заказ на сайте)" });
+
+    if (++c.turns > MAX_AI_TURNS) {
+        if (c.turns === MAX_AI_TURNS + 1) {
+            await send(replyJid, "Передаю ваш вопрос менеджеру — он ответит вам здесь в ближайшее время.");
+            await notifyManager(`🙋 Нужен менеджер (лимит ответов бота)\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nПоследнее сообщение: «${text.slice(0, 500)}»`);
+        }
+        return;
+    }
+
+    await catalog.refresh();
+    let out;
+    try {
+        out = await gemini.ask(systemPrompt(c), c.history);
+    } catch (e) {
+        await send(replyJid, "Секунду, уточню у менеджера и вернусь с ответом 🙏");
+        await notifyManager(`⚠️ Бот не смог ответить клиенту (ошибка ИИ)\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСообщение: «${text.slice(0, 500)}»`);
+        return;
+    }
+
+    const { kaspi } = cfg();
+    let reply = String(out.reply || "").trim();
+
+    if (out.event === "changed") {
+        const priced = catalog.priceItems(out.items);
+        if (priced) {
+            c.changed = priced;
+            reply += `\n\n*Новый состав заказа ${c.orderId}:*\n${priced.lines.map((l) => `• ${l.text} — ${money(l.sum)}`).join("\n")}\n*Итого: ${money(priced.total)}*`;
+            if (kaspi) reply += `\n\nОплата по ссылке Kaspi:\n${kaspi}\nУкажите сумму ${money(priced.total)}.`;
+            await notifyManager(`✏️ Клиент изменил заказ\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nБыло: ${c.items} — ${money(c.total)}\nСтало: ${priced.lines.map((l) => l.text).join("; ")} — ${money(priced.total)}`);
+        } else {
+            warn(`order ${c.orderId}: model proposed items that are not in the catalog`, JSON.stringify(out.items));
+        }
+    } else if (out.pay_link && kaspi && !reply.includes(kaspi)) {
+        reply += `\n\nСсылка на оплату Kaspi:\n${kaspi}\nУкажите сумму ${money(c.changed ? c.changed.total : c.total)}.`;
+    }
+
+    if (reply) {
+        await send(replyJid, reply);
+        c.history.push({ role: "model", text: reply });
+    }
+
+    const amount = c.changed ? c.changed.total : c.total;
+    const composition = c.changed ? c.changed.lines.map((l) => l.text).join("; ") : c.items;
+    if (out.event === "paid" && c.status !== "paid_reported") {
+        c.status = "paid_reported";
+        await notifyManager(`💳 Проверьте оплату в Kaspi\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nСостав: ${composition}\nСообщение клиента: «${text.slice(0, 300)}»`);
+    } else if (out.event === "declined" && c.status !== "declined") {
+        c.status = "declined";
+        await notifyManager(`❌ Клиент отказался от заказа\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nПричина: ${out.reason || text.slice(0, 300)}`);
+    } else if (out.event === "handoff") {
+        await notifyManager(`🙋 Клиенту нужен менеджер\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nВопрос: ${out.reason || text.slice(0, 500)}`);
+    }
+}
+
+function onMessages(upsert) {
+    if (upsert.type !== "notify") return;
+    const s = sock();
+    if (!s) return;
+    for (const msg of upsert.messages || []) {
+        const key = msg.key || {};
+        const jid = key.remoteJid || "";
+        if (key.fromMe || !jid || jid.endsWith("@g.us") || jid.endsWith("@newsletter") || jid === "status@broadcast") continue;
+        const run = async () => {
+            const pn = await phoneOf(s, key);
+            if (!pn || pn === cfg().manager) return;
+            const c = findChat(pn);
+            if (!c) return; // not a client with a recent order — leave it to the human
+            try {
+                await handleIncoming(c, jid, textOf(msg));
+            } catch (e) {
+                warn(`reply to +${pn} failed:`, e.message);
+            }
+        };
+        // keep one reply at a time per client so messages are answered in order
+        const prev = queues.get(jid) || Promise.resolve();
+        const next = prev.then(run, run);
+        queues.set(jid, next);
+        next.finally(() => queues.get(jid) === next && queues.delete(jid));
+    }
+}
+
+function attachListener() {
+    const s = global.sock;
+    if (!s || s === attachedSock || !s.ev) return;
+    attachedSock = s;
+    s.ev.on("messages.upsert", (u) => {
+        try {
+            onMessages(u);
+        } catch (e) {
+            warn("message handler error:", e.message);
+        }
+    });
+    log("listening to incoming WhatsApp messages");
+}
+
+async function contactNewLead(lead) {
+    const s = sock();
+    if (!s) return false; // try again on the next poll
+    if (!lead.phone) {
+        await notifyManager(`⚠️ В заявке ${lead.id} нет корректного телефона — бот не смог написать клиенту.\nИмя: ${lead.name || "—"}, сумма ${money(lead.total)}`);
+        return true;
+    }
+    let jid = `${lead.phone}@s.whatsapp.net`;
+    try {
+        const [r] = (await s.onWhatsApp(lead.phone)) || [];
+        if (!r || !r.exists) {
+            await notifyManager(`⚠️ Номер +${lead.phone} из заявки ${lead.id} не зарегистрирован в WhatsApp — свяжитесь с клиентом иначе.\nИмя: ${lead.name || "—"}, сумма ${money(lead.total)}`);
+            return true;
+        }
+        jid = r.jid || jid;
+    } catch (e) {
+        warn("onWhatsApp check failed, sending anyway:", e.message);
+    }
+    const c = newChat(lead);
+    c.jid = jid;
+    const text = firstMessage(c);
+    await send(jid, text);
+    c.history.push({ role: "model", text });
+    chats.set(lead.phone, c);
+    log(`order ${lead.id}: first message sent to +${lead.phone}`);
+    return true;
+}
+
+async function poll(firstRun) {
+    let leads;
+    try {
+        leads = await fetchLeads();
+    } catch (e) {
+        warn("cannot read orders:", e.message);
+        return;
+    }
+    lastLeads = leads;
+    const { startAt } = cfg();
+    if (firstRun) {
+        // On (re)start only remember what is already in the sheet: no messages to old orders.
+        leads.forEach((l) => seen.add(l.id));
+        log(`watching orders: ${leads.length} existing orders skipped`);
+        return;
+    }
+    const fresh = leads.filter((l) => !seen.has(l.id) && l.createdAt >= startAt).sort((a, b) => a.createdAt - b.createdAt);
+    for (const lead of fresh) {
+        try {
+            if (await contactNewLead(lead)) seen.add(lead.id);
+        } catch (e) {
+            warn(`order ${lead.id}: cannot contact client:`, e.message);
+        }
+        await sleep(3000);
+    }
+    leads.filter((l) => l.createdAt < startAt).forEach((l) => seen.add(l.id));
+}
+
+async function start() {
+    if (process.env.SALES_ENABLED === "false") return log("disabled (SALES_ENABLED=false)");
+    const missing = ["GEMINI_API_KEY", "LEADS_ENDPOINT", "LEADS_ADMIN_LOGIN", "LEADS_ADMIN_PASSWORD", "KASPI_PAY_LINK", "MANAGER_NUMBER"].filter((k) => !process.env[k]);
+    if (missing.length) warn("missing settings:", missing.join(", "));
+
+    setInterval(attachListener, 2000);
+    await catalog.refresh(true);
+    // wait until WhatsApp is connected before the first look at the sheet
+    while (!sock()) await sleep(5000);
+    attachListener();
+    await poll(true);
+    setInterval(() => poll(false).catch((e) => warn("poll error:", e.message)), POLL_MS);
+}
+
+module.exports = { start, _test: { poll, onMessages, chats } };

@@ -25,3 +25,10 @@ try {
         console.error("⚠️ Error launching core engine:", err.message);
     }
 }
+
+// JUPARFUME: orders from Google Sheets → WhatsApp confirmation, Kaspi link, Gemini consultant.
+try {
+    require("./sales").start().catch((e) => console.error("⚠️ [SALES] stopped:", e.message));
+} catch (err) {
+    console.error("⚠️ [SALES] failed to load:", err.message);
+}

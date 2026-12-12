@@ -8,6 +8,20 @@ const { log, warn, normalizePhone, digitsFromJid, money, sleep } = require("./ut
 const catalog = require("./catalog");
 const { fetchLeads } = require("./leads");
 const gemini = require("./gemini");
+const claude = require("./claude");
+
+/** Claude Haiku when ANTHROPIC_API_KEY is set (Gemini as backup), otherwise Gemini. */
+async function askAI(system, history) {
+    if (claude.enabled()) {
+        try {
+            return await claude.ask(system, history);
+        } catch (e) {
+            if (!process.env.GEMINI_API_KEY) throw e;
+            warn("Claude unavailable, falling back to Gemini");
+        }
+    }
+    return gemini.ask(system, history);
+}
 
 const POLL_MS = 60 * 1000;
 const MAX_AI_TURNS = 40; // per client, protects the free Gemini quota
@@ -176,7 +190,7 @@ async function handleIncoming(c, replyJid, text) {
     s?.sendPresenceUpdate?.("composing", replyJid).catch?.(() => {});
     let out;
     try {
-        out = await gemini.ask(systemPrompt(c), c.history);
+        out = await askAI(systemPrompt(c), c.history);
     } catch (e) {
         c.history.pop(); // let the next message retry this one
         await send(replyJid, "Извините, задержка с ответом — менеджер ответит вам здесь в ближайшее время 🙏");
@@ -347,8 +361,9 @@ async function poll() {
 
 async function start() {
     if (process.env.SALES_ENABLED === "false") return log("disabled (SALES_ENABLED=false)");
-    const missing = ["GEMINI_API_KEY", "LEADS_ENDPOINT", "LEADS_BOT_SECRET", "KASPI_PAY_LINK", "MANAGER_NUMBER"].filter((k) => !process.env[k]);
+    const missing = [process.env.ANTHROPIC_API_KEY ? null : "GEMINI_API_KEY", "LEADS_ENDPOINT", "LEADS_BOT_SECRET", "KASPI_PAY_LINK", "MANAGER_NUMBER"].filter((k) => k && !process.env[k]);
     if (missing.length) warn("missing settings:", missing.join(", "));
+    log(`AI: ${claude.enabled() ? `Claude (${process.env.ANTHROPIC_MODEL || "claude-haiku-5-5"})${process.env.GEMINI_API_KEY ? " + Gemini backup" : ""}` : "Gemini"}`);
 
     setInterval(attachListener, 2000);
     await catalog.refresh(true);

@@ -1,16 +1,17 @@
-// Reads orders from the Google Sheet through the site's Apps Script (mode "leads").
+// Reads recent orders from the Google Sheet through the site's Apps Script.
+// Uses a separate read-only key (mode "bot_leads" + BOT_SECRET in Apps Script),
+// so the bot never needs the admin login and password.
 const { normalizePhone } = require("./util");
 
 async function fetchLeads() {
     const url = process.env.LEADS_ENDPOINT;
-    const login = process.env.LEADS_ADMIN_LOGIN;
-    const password = process.env.LEADS_ADMIN_PASSWORD;
-    if (!url || !login || !password) throw new Error("LEADS_ENDPOINT / LEADS_ADMIN_LOGIN / LEADS_ADMIN_PASSWORD are not set");
+    const secret = process.env.LEADS_BOT_SECRET;
+    if (!url || !secret) throw new Error("LEADS_ENDPOINT / LEADS_BOT_SECRET are not set");
 
     const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify({ mode: "leads", login, password }),
+        body: JSON.stringify({ mode: "bot_leads", secret }),
         redirect: "follow",
         signal: AbortSignal.timeout(30_000),
     });

@@ -313,7 +313,7 @@ async function poll(firstRun) {
 
 async function start() {
     if (process.env.SALES_ENABLED === "false") return log("disabled (SALES_ENABLED=false)");
-    const missing = ["GEMINI_API_KEY", "LEADS_ENDPOINT", "LEADS_ADMIN_LOGIN", "LEADS_ADMIN_PASSWORD", "KASPI_PAY_LINK", "MANAGER_NUMBER"].filter((k) => !process.env[k]);
+    const missing = ["GEMINI_API_KEY", "LEADS_ENDPOINT", "LEADS_BOT_SECRET", "KASPI_PAY_LINK", "MANAGER_NUMBER"].filter((k) => !process.env[k]);
     if (missing.length) warn("missing settings:", missing.join(", "));
 
     setInterval(attachListener, 2000);

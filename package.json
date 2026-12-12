@@ -7,7 +7,8 @@
     "start": "node index.js",
     "dev": "npx nodemon --watch config.env --ext js,json,env index.js",
     "pm2": "pm2 start ecosystem.config.js",
-    "logs": "pm2 logs nexus-bot"
+    "logs": "pm2 logs nexus-bot",
+    "postinstall": "node scripts/patch-browser.js"
   },
   "keywords": [],
   "author": "",

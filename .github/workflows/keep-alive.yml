@@ -1,0 +1,20 @@
+name: Keep bot awake
+
+# Render free web services sleep after ~15 minutes without HTTP traffic.
+# GitHub may start scheduled runs late, so ping every 5 minutes, not 10.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping bot
+        run: |
+          curl --silent --show-error --fail --max-time 90 \
+               --retry 3 --retry-delay 10 --retry-all-errors \
+               https://juparfume-bot.onrender.com/ -o /dev/null \
+               -w "HTTP %{http_code} in %{time_total}s\n"

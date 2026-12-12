@@ -225,9 +225,10 @@ function onMessages(upsert) {
         if (key.fromMe || !jid || jid.endsWith("@g.us") || jid.endsWith("@newsletter") || jid === "status@broadcast") continue;
         const run = async () => {
             const pn = await phoneOf(s, key);
-            if (!pn || pn === cfg().manager) return;
+            if (!pn) return log(`incoming from ${jid}: phone number unknown, skipped`);
             const c = findChat(pn);
             if (!c) return; // not a client with a recent order — leave it to the human
+            log(`order ${c.orderId}: message from +${pn}`);
             try {
                 await handleIncoming(c, jid, textOf(msg));
             } catch (e) {

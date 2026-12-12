@@ -171,13 +171,23 @@ async function handleIncoming(c, replyJid, text) {
     }
 
     await catalog.refresh();
+    const s = sock();
+    const typing = setInterval(() => s?.sendPresenceUpdate?.("composing", replyJid).catch?.(() => {}), 8000);
+    s?.sendPresenceUpdate?.("composing", replyJid).catch?.(() => {});
     let out;
     try {
         out = await gemini.ask(systemPrompt(c), c.history);
     } catch (e) {
-        await send(replyJid, "Секунду, уточню у менеджера и вернусь с ответом 🙏");
-        await notifyManager(`⚠️ Бот не смог ответить клиенту (ошибка ИИ)\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСообщение: «${text.slice(0, 500)}»`);
+        c.history.pop(); // let the next message retry this one
+        await send(replyJid, "Извините, задержка с ответом — менеджер ответит вам здесь в ближайшее время 🙏");
+        if (!c.alertedAt || Date.now() - c.alertedAt > 10 * 60 * 1000) {
+            c.alertedAt = Date.now();
+            await notifyManager(`⚠️ Бот не смог ответить клиенту (ИИ перегружен)\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСообщение: «${text.slice(0, 500)}»\nОтветьте клиенту вручную.`);
+        }
         return;
+    } finally {
+        clearInterval(typing);
+        s?.sendPresenceUpdate?.("paused", replyJid).catch?.(() => {});
     }
 
     const { kaspi } = cfg();
@@ -215,6 +225,28 @@ async function handleIncoming(c, replyJid, text) {
     }
 }
 
+const DEBOUNCE_MS = 5000;
+const pending = new Map(); // jid -> { texts: string[], timer, c, pn }
+
+function flush(jid) {
+    const p = pending.get(jid);
+    if (!p) return;
+    pending.delete(jid);
+    const text = p.texts.filter(Boolean).join("\n");
+    const run = async () => {
+        try {
+            await handleIncoming(p.c, jid, text);
+        } catch (e) {
+            warn(`reply to +${p.pn} failed:`, e.message);
+        }
+    };
+    // one reply at a time per client so the dialogue stays in order
+    const prev = queues.get(jid) || Promise.resolve();
+    const next = prev.then(run, run);
+    queues.set(jid, next);
+    next.finally(() => queues.get(jid) === next && queues.delete(jid));
+}
+
 function onMessages(upsert) {
     if (upsert.type !== "notify") return;
     const s = sock();
@@ -223,23 +255,22 @@ function onMessages(upsert) {
         const key = msg.key || {};
         const jid = key.remoteJid || "";
         if (key.fromMe || !jid || jid.endsWith("@g.us") || jid.endsWith("@newsletter") || jid === "status@broadcast") continue;
-        const run = async () => {
+        // skip old messages re-delivered after a reconnect
+        const ts = Number(msg.messageTimestamp) * 1000;
+        if (ts && Date.now() - ts > 10 * 60 * 1000) continue;
+        (async () => {
             const pn = await phoneOf(s, key);
             if (!pn) return log(`incoming from ${jid}: phone number unknown, skipped`);
             const c = findChat(pn);
             if (!c) return; // not a client with a recent order — leave it to the human
             log(`order ${c.orderId}: message from +${pn}`);
-            try {
-                await handleIncoming(c, jid, textOf(msg));
-            } catch (e) {
-                warn(`reply to +${pn} failed:`, e.message);
-            }
-        };
-        // keep one reply at a time per client so messages are answered in order
-        const prev = queues.get(jid) || Promise.resolve();
-        const next = prev.then(run, run);
-        queues.set(jid, next);
-        next.finally(() => queues.get(jid) === next && queues.delete(jid));
+            const p = pending.get(jid) || { texts: [], timer: null, c, pn };
+            p.texts.push(textOf(msg));
+            clearTimeout(p.timer);
+            p.timer = setTimeout(() => flush(jid), DEBOUNCE_MS);
+            pending.set(jid, p);
+            s.sendPresenceUpdate?.("composing", jid).catch?.(() => {});
+        })().catch((e) => warn("incoming message error:", e.message));
     }
 }
 

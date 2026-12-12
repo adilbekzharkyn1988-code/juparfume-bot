@@ -18,6 +18,7 @@ const chats = new Map(); // client phone digits -> conversation
 const queues = new Map(); // phone -> Promise (one reply at a time per client)
 let lastLeads = [];
 let attachedSock = null;
+let initialized = false; // first successful read of the sheet done
 
 const cfg = () => ({
     kaspi: process.env.KASPI_PAY_LINK || "",
@@ -283,7 +284,7 @@ async function contactNewLead(lead) {
     return true;
 }
 
-async function poll(firstRun) {
+async function poll() {
     let leads;
     try {
         leads = await fetchLeads();
@@ -293,8 +294,9 @@ async function poll(firstRun) {
     }
     lastLeads = leads;
     const { startAt } = cfg();
-    if (firstRun) {
+    if (!initialized) {
         // On (re)start only remember what is already in the sheet: no messages to old orders.
+        initialized = true;
         leads.forEach((l) => seen.add(l.id));
         log(`watching orders: ${leads.length} existing orders skipped`);
         return;
@@ -321,8 +323,8 @@ async function start() {
     // wait until WhatsApp is connected before the first look at the sheet
     while (!sock()) await sleep(5000);
     attachListener();
-    await poll(true);
-    setInterval(() => poll(false).catch((e) => warn("poll error:", e.message)), POLL_MS);
+    await poll();
+    setInterval(() => poll().catch((e) => warn("poll error:", e.message)), POLL_MS);
 }
 
 module.exports = { start, _test: { poll, onMessages, chats } };

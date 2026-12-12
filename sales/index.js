@@ -26,6 +26,16 @@ async function askAI(system, history) {
 const POLL_MS = 60 * 1000;
 const MAX_AI_TURNS = 40; // per client, protects the free Gemini quota
 const MAX_HISTORY = 30;
+const HOUR = 60 * 60 * 1000;
+const IDLE_MS = (Number(process.env.SESSION_IDLE_HOURS) || 24) * HOUR; // since the client's last message
+const MAX_MS = (Number(process.env.SESSION_MAX_HOURS) || 48) * HOUR; // since the order was placed
+
+/** The AI talks to the client only while the session is open. */
+function isOpen(c, now = Date.now()) {
+    if (c.status === "declined" || c.status === "expired") return false;
+    if (now - c.createdAt > MAX_MS) return false;
+    return now - (c.lastClientAt || c.createdAt) <= IDLE_MS;
+}
 
 const seen = new Set(); // order ids already known
 const chats = new Map(); // client phone digits -> conversation
@@ -103,7 +113,7 @@ function systemPrompt(c) {
 Состав: ${c.items}
 Сумма к оплате: ${c.total} ₸
 ${c.changed ? `Клиент уже согласовал новый состав: ${c.changed.lines.map((l) => l.text).join("; ")}, сумма ${c.changed.total} ₸.` : ""}
-Ссылка на оплату Kaspi уже отправлена клиенту. Оплата — по общей ссылке Kaspi, сумму клиент вводит сам. Оплату проверяет менеджер вручную.
+${c.status === "paid_reported" ? "Клиент УЖЕ сообщил об оплате, менеджер проверяет поступление. Больше ничего не предлагай и не продавай: только вежливо отвечай на вопросы; доставку, сроки и всё остальное — уточнит менеджер (event handoff).\n" : ""}Ссылка на оплату Kaspi уже отправлена клиенту. Оплата — по общей ссылке Kaspi, сумму клиент вводит сам. Оплату проверяет менеджер вручную.
 
 КАК ОТВЕЧАТЬ
 - Коротко: 1–4 предложения. Дружелюбно, без давления, на «вы». На языке клиента (русский или казахский).
@@ -153,10 +163,11 @@ function findChat(pn) {
     if (chats.has(pn)) return chats.get(pn);
     const { startAt } = cfg();
     const lead = lastLeads
-        .filter((l) => l.phone === pn && l.createdAt >= startAt && Date.now() - l.createdAt < 7 * 864e5)
+        .filter((l) => l.phone === pn && l.createdAt >= startAt && Date.now() - l.createdAt < MAX_MS && !/^отказ/i.test(l.status))
         .sort((a, b) => b.createdAt - a.createdAt)[0];
     if (!lead) return null;
     const c = newChat(lead);
+    if (/сообщил об оплате/i.test(lead.status)) c.status = "paid_reported";
     c.history.push({ role: "model", text: firstMessage(c) });
     chats.set(pn, c);
     return c;
@@ -174,6 +185,8 @@ function newChat(lead) {
         turns: 0,
         changed: null,
         status: "awaiting",
+        createdAt: lead.createdAt || Date.now(),
+        lastClientAt: 0,
     };
 }
 
@@ -301,6 +314,8 @@ function onMessages(upsert) {
             if (!pn) return log(`incoming from ${jid}: phone number unknown, skipped`);
             const c = findChat(pn);
             if (!c) return; // not a client with a recent order — leave it to the human
+            if (!isOpen(c)) return log(`order ${c.orderId}: session closed, message from +${pn} left to the manager`);
+            c.lastClientAt = Date.now();
             log(`order ${c.orderId}: message from +${pn}`);
             const p = pending.get(jid) || { texts: [], timer: null, c, pn };
             p.texts.push(textOf(msg));
@@ -354,6 +369,17 @@ async function contactNewLead(lead) {
     return true;
 }
 
+async function sweepExpired() {
+    const now = Date.now();
+    for (const c of chats.values()) {
+        if (c.status !== "awaiting" || isOpen(c, now)) continue;
+        c.status = "expired";
+        log(`order ${c.orderId}: session closed without payment`);
+        await writeSheet(c, { status: "не оплачен — бот закрыл диалог, связаться с клиентом" });
+        await notifyManager(`⏰ Заказ не оплачен, бот закрыл диалог\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(c.changed ? c.changed.total : c.total)}\n${c.lastClientAt ? "Клиент переписывался с ботом, но не оплатил." : "Клиент не ответил на сообщение бота."}\nСвяжитесь с клиентом лично.`);
+    }
+}
+
 async function poll() {
     let leads;
     try {
@@ -396,6 +422,7 @@ async function start() {
     attachListener();
     await poll();
     setInterval(() => poll().catch((e) => warn("poll error:", e.message)), POLL_MS);
+    setInterval(() => sweepExpired().catch((e) => warn("sweep error:", e.message)), 5 * 60 * 1000);
 }
 
-module.exports = { start, _test: { poll, onMessages, chats } };
+module.exports = { start, _test: { poll, onMessages, chats, sweepExpired, isOpen } };

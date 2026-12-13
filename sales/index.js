@@ -44,6 +44,12 @@ let lastLeads = [];
 let attachedSock = null;
 let initialized = false; // first successful read of the sheet done
 
+// After a restart/sleep: orders this fresh that the bot has not touched yet still get the first message.
+const CATCHUP_MS = (Number(process.env.CATCHUP_HOURS) || 12) * 3600 * 1000;
+// Status written right after the first message; the site writes "new" (or the chat-order status) on creation.
+const STATUS_CONTACTED = "бот написал в WhatsApp — ждёт оплаты";
+const untouched = (status) => /^(|new|ждёт оплаты — проверить kaspi)$/i.test(String(status || "").trim());
+
 const cfg = () => ({
     kaspi: process.env.KASPI_PAY_LINK || "",
     manager: normalizePhone(process.env.MANAGER_NUMBER || ""),
@@ -345,6 +351,7 @@ async function contactNewLead(lead) {
     const s = sock();
     if (!s) return false; // try again on the next poll
     if (!lead.phone) {
+        await writeSheet({ orderId: lead.id }, { status: "нет телефона — бот не написал" });
         await notifyManager(`⚠️ В заявке ${lead.id} нет корректного телефона — бот не смог написать клиенту.\nИмя: ${lead.name || "—"}, сумма ${money(lead.total)}`);
         return true;
     }
@@ -352,6 +359,7 @@ async function contactNewLead(lead) {
     try {
         const [r] = (await s.onWhatsApp(lead.phone)) || [];
         if (!r || !r.exists) {
+            await writeSheet({ orderId: lead.id }, { status: "номер не в WhatsApp — связаться иначе" });
             await notifyManager(`⚠️ Номер +${lead.phone} из заявки ${lead.id} не зарегистрирован в WhatsApp — свяжитесь с клиентом иначе.\nИмя: ${lead.name || "—"}, сумма ${money(lead.total)}`);
             return true;
         }
@@ -366,6 +374,7 @@ async function contactNewLead(lead) {
     c.history.push({ role: "model", text });
     chats.set(lead.phone, c);
     log(`order ${lead.id}: first message sent to +${lead.phone}`);
+    await writeSheet(c, { status: STATUS_CONTACTED });
     return true;
 }
 
@@ -391,11 +400,14 @@ async function poll() {
     lastLeads = leads;
     const { startAt } = cfg();
     if (!initialized) {
-        // On (re)start only remember what is already in the sheet: no messages to old orders.
+        // First read after (re)start: old orders and orders the bot already handled are skipped;
+        // fresh untouched ones (came in while the bot was asleep/restarting) are contacted below.
         initialized = true;
-        leads.forEach((l) => seen.add(l.id));
-        log(`watching orders: ${leads.length} existing orders skipped`);
-        return;
+        const now = Date.now();
+        const missed = leads.filter((l) => l.createdAt >= startAt && now - l.createdAt < CATCHUP_MS && untouched(l.status));
+        const missedIds = new Set(missed.map((l) => l.id));
+        leads.forEach((l) => missedIds.has(l.id) || seen.add(l.id));
+        log(`watching orders: ${leads.length - missed.length} skipped, ${missed.length} missed while offline${missed.length ? ` (${missed.map((l) => l.id).join(", ")})` : ""}`);
     }
     const fresh = leads.filter((l) => !seen.has(l.id) && l.createdAt >= startAt).sort((a, b) => a.createdAt - b.createdAt);
     for (const lead of fresh) {

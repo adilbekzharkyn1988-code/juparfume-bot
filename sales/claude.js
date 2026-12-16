@@ -1,4 +1,4 @@
-// Claude (Anthropic API) — same contract as gemini.js: returns {reply, event, items, pay_link, reason}.
+// Claude (Anthropic API) — same contract as gemini.js: returns {reply, event, items, invoice_phone, reason}.
 // The structured answer is forced through a single tool call; the large system prompt
 // (rules + catalog) is cached, so repeated turns cost a fraction of the input price.
 const { warn } = require("./util");
@@ -12,7 +12,7 @@ const TOOL = {
         type: "object",
         properties: {
             reply: { type: "string", description: "Текст ответа клиенту в WhatsApp" },
-            event: { type: "string", enum: ["none", "paid", "changed", "declined", "handoff"] },
+            event: { type: "string", enum: ["none", "paid", "changed", "declined", "handoff", "invoice"] },
             items: {
                 type: "array",
                 description: "Только для event=changed: полный новый состав заказа",
@@ -26,10 +26,10 @@ const TOOL = {
                     required: ["slug", "ml", "qty"],
                 },
             },
-            pay_link: { type: "boolean", description: "Добавить к ответу ссылку на оплату" },
+            invoice_phone: { type: "string", description: "Только для event=invoice: другой номер для счёта, если клиент его назвал" },
             reason: { type: "string", description: "Кратко для менеджера: причина отказа или вопрос клиента" },
         },
-        required: ["reply", "event", "pay_link"],
+        required: ["reply", "event"],
     },
 };
 

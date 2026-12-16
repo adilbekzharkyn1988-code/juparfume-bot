@@ -3,7 +3,8 @@
 //     (order confirmation + Kaspi payment link);
 //  2. answers the client with Gemini: finds out doubts, budget, favourite scents and
 //     suggests fragrances from the catalog (no discounts);
-//  3. tells the manager in WhatsApp to check the payment when the client says they paid.
+//  3. tells the manager in WhatsApp to check the payment when the client says they paid;
+//  4. reminds once about the payment if the client stays silent (REMIND_HOURS, default 3).
 const { log, warn, normalizePhone, digitsFromJid, money, sleep } = require("./util");
 const catalog = require("./catalog");
 const { fetchLeads, updateLead } = require("./leads");
@@ -48,6 +49,9 @@ let initialized = false; // first successful read of the sheet done
 const CATCHUP_MS = (Number(process.env.CATCHUP_HOURS) || 12) * 3600 * 1000;
 // Status written right after the first message; the site writes "new" (or the chat-order status) on creation.
 const STATUS_CONTACTED = "бот написал в WhatsApp — ждёт оплаты";
+// Status after the one payment reminder. Kept in the sheet, so a restart does not remind twice.
+const STATUS_REMINDED = "бот напомнил об оплате — ждёт оплаты";
+const REMIND_MS = (Number(process.env.REMIND_HOURS) || 3) * HOUR;
 const untouched = (status) => /^(|new|ждёт оплаты — проверить kaspi)$/i.test(String(status || "").trim());
 
 const cfg = () => ({
@@ -378,6 +382,54 @@ async function contactNewLead(lead) {
     return true;
 }
 
+function reminderMessage(lead) {
+    const { kaspi } = cfg();
+    return [
+        `Здравствуйте${lead.name ? `, ${lead.name}` : ""}! Напоминаем о заказе *${lead.orderId || lead.id}* на сумму *${money(lead.total)}*.`,
+        "",
+        kaspi ? `Оплатить можно по ссылке Kaspi:\n${kaspi}\nУкажите сумму ${money(lead.total)}.` : "Ссылку на оплату пришлёт менеджер.",
+        "Если уже оплатили — напишите «оплатил(а)», менеджер проверит поступление.",
+        "",
+        "Если есть сомнения по аромату — напишите, помогу подобрать 🙂",
+    ].join("\n");
+}
+
+/**
+ * One payment reminder per order, at any time of day. Only while the status is still
+ * "bot wrote — waiting for payment": once the client says they paid, declines, asks for
+ * a manager, or the manager changes the status in the sheet, no reminder is sent.
+ * Timing is taken from the sheet (order time) and the client's last message, so it
+ * survives restarts and Render sleeping.
+ */
+async function remindUnpaid(leads) {
+    const s = sock();
+    if (!s) return;
+    const { startAt } = cfg();
+    const now = Date.now();
+    for (const lead of leads) {
+        if (lead.status !== STATUS_CONTACTED || lead.createdAt < startAt || !lead.phone) continue;
+        const c = chats.get(lead.phone);
+        if (c && c.orderId !== lead.id) continue; // the client has a newer order — remind about that one
+        if (c && c.status !== "awaiting") continue;
+        const since = Math.max(lead.createdAt, (c && c.lastClientAt) || 0);
+        if (now - since < REMIND_MS || now - lead.createdAt >= IDLE_MS) continue;
+        if (pending.has(c ? c.jid : "") || (c && queues.has(c.jid))) continue; // the client is writing right now
+        const jid = c ? c.jid : `${lead.phone}@s.whatsapp.net`;
+        const text = reminderMessage(lead);
+        try {
+            await send(jid, text);
+        } catch (e) {
+            warn(`order ${lead.id}: reminder failed:`, e.message);
+            continue;
+        }
+        if (c) c.history.push({ role: "model", text });
+        lead.status = STATUS_REMINDED;
+        log(`order ${lead.id}: payment reminder sent to +${lead.phone}`);
+        await writeSheet({ orderId: lead.id }, { status: STATUS_REMINDED });
+        await sleep(3000);
+    }
+}
+
 async function sweepExpired() {
     const now = Date.now();
     for (const c of chats.values()) {
@@ -419,6 +471,7 @@ async function poll() {
         await sleep(3000);
     }
     leads.filter((l) => l.createdAt < startAt).forEach((l) => seen.add(l.id));
+    await remindUnpaid(leads);
 }
 
 async function start() {
@@ -437,4 +490,4 @@ async function start() {
     setInterval(() => sweepExpired().catch((e) => warn("sweep error:", e.message)), 5 * 60 * 1000);
 }
 
-module.exports = { start, _test: { poll, onMessages, chats, sweepExpired, isOpen } };
+module.exports = { start, _test: { poll, onMessages, chats, sweepExpired, isOpen, remindUnpaid } };

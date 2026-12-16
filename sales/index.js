@@ -1,11 +1,14 @@
 // JUPARFUME sales assistant:
 //  1. watches new orders in the Google Sheet and writes to the client in WhatsApp
-//     (order confirmation + Kaspi payment link);
+//     (order confirmation + offer to send a Kaspi invoice to the client's number, no links);
 //  2. answers the client with Gemini: finds out doubts, budget, favourite scents and
 //     suggests fragrances from the catalog (no discounts);
 //  3. tells the manager in WhatsApp to check the payment when the client says they paid;
-//  4. reminds once about the payment if the client stays silent (REMIND_HOURS, default 3).
+//  4. tells the manager to issue the Kaspi invoice when the client agrees; when the manager
+//     answers "выставил", tells the client the invoice is in the Kaspi app;
+//  5. reminds once per stage if the client stays silent (REMIND_HOURS, default 3).
 const { log, warn, normalizePhone, digitsFromJid, money, sleep } = require("./util");
+const prettyPhone = (d) => (/^7\d{10}$/.test(d) ? `+7 ${d.slice(1, 4)} ${d.slice(4, 7)} ${d.slice(7, 9)} ${d.slice(9)}` : `+${d}`);
 const catalog = require("./catalog");
 const { fetchLeads, updateLead } = require("./leads");
 const gemini = require("./gemini");
@@ -47,15 +50,20 @@ let initialized = false; // first successful read of the sheet done
 
 // After a restart/sleep: orders this fresh that the bot has not touched yet still get the first message.
 const CATCHUP_MS = (Number(process.env.CATCHUP_HOURS) || 12) * 3600 * 1000;
-// Status written right after the first message; the site writes "new" (or the chat-order status) on creation.
-const STATUS_CONTACTED = "бот написал в WhatsApp — ждёт оплаты";
-// Status after the one payment reminder. Kept in the sheet, so a restart does not remind twice.
+// Statuses in the sheet. They also carry the state across restarts (one reminder per stage).
+// Written right after the first message; the site writes "new" (or the chat-order status) on creation.
+const STATUS_CONTACTED = "бот написал в WhatsApp — ждёт ответа";
+const STATUS_CONTACTED_OLD = "бот написал в WhatsApp — ждёт оплаты"; // before Kaspi invoices
+const STATUS_CONTACT_REMINDED = "бот напомнил — ждёт ответа";
+const STATUS_INVOICE_REQUESTED = "клиент согласен на счёт — ВЫСТАВИТЬ СЧЁТ в Kaspi";
+const STATUS_INVOICED = "счёт Kaspi выставлен — ждёт оплаты";
+// Status after the payment reminder.
 const STATUS_REMINDED = "бот напомнил об оплате — ждёт оплаты";
+const isContacted = (st) => st === STATUS_CONTACTED || st === STATUS_CONTACTED_OLD;
 const REMIND_MS = (Number(process.env.REMIND_HOURS) || 3) * HOUR;
 const untouched = (status) => /^(|new|ждёт оплаты — проверить kaspi)$/i.test(String(status || "").trim());
 
 const cfg = () => ({
-    kaspi: process.env.KASPI_PAY_LINK || "",
     manager: normalizePhone(process.env.MANAGER_NUMBER || ""),
     startAt: Date.parse(process.env.SALES_START_AT || "") || 0,
 });
@@ -97,22 +105,26 @@ const itemsLines = (itemsText) =>
         .join("\n");
 
 function firstMessage(c) {
-    const { kaspi } = cfg();
     return [
         `Здравствуйте${c.name ? `, ${c.name}` : ""}! Это JUPARFUME 👋`,
         `Ваш заказ *${c.orderId}*:`,
         itemsLines(c.items),
         `*Итого: ${money(c.total)}*`,
         "",
-        kaspi ? `Оплата через Kaspi: ${kaspi}\nСумму ${money(c.total)} введите вручную.` : "Ссылку на оплату пришлёт менеджер.",
-        "",
-        "Всё верно в заказе?",
+        `Оплата — счётом в Kaspi, без ссылок. Выставить счёт на номер ${prettyPhone(c.phone)}?`,
     ].join("\n");
+}
+
+function invoiceState(c) {
+    if (c.invoice === "sent") return `Счёт в Kaspi УЖЕ выставлен на ${prettyPhone(c.invoicePhone || c.phone)} — клиенту нужно только оплатить его в приложении Kaspi.`;
+    if (c.invoice === "requested") return `Клиент уже согласился на счёт, менеджер выставляет его на ${prettyPhone(c.invoicePhone || c.phone)} (около 5 минут). Повторно не спрашивай.`;
+    return "Счёт ещё не выставлен: клиенту предложили выставить счёт в Kaspi на его номер, он пока не согласился.";
 }
 
 function systemPrompt(c) {
     return `Ты — консультант магазина нишевой парфюмерии JUPARFUME (Алматы, доставка по Казахстану). Магазин продаёт оригинальные ароматы на распив: 5 мл и 10 мл.
 Клиент оставил заказ на сайте, тебе нужно помочь ему оплатить его. Ты пишешь клиенту в WhatsApp.
+Номер клиента в WhatsApp: ${prettyPhone(c.phone)}
 
 ЗАКАЗ КЛИЕНТА
 Номер: ${c.orderId}
@@ -120,14 +132,19 @@ function systemPrompt(c) {
 Состав: ${c.items}
 Сумма к оплате: ${c.total} ₸
 ${c.changed ? `Клиент уже согласовал новый состав: ${c.changed.lines.map((l) => l.text).join("; ")}, сумма ${c.changed.total} ₸.` : ""}
-${c.status === "paid_reported" ? "Клиент УЖЕ сообщил об оплате, менеджер проверяет поступление. Больше ничего не предлагай и не продавай: только вежливо отвечай на вопросы; доставку, сроки и всё остальное — уточнит менеджер (event handoff).\n" : ""}Ссылка на оплату Kaspi уже отправлена клиенту. Оплата — по общей ссылке Kaspi, сумму клиент вводит сам. Оплату проверяет менеджер вручную.
+${c.status === "paid_reported" ? "Клиент УЖЕ сообщил об оплате, менеджер проверяет поступление. Больше ничего не предлагай и не продавай: только вежливо отвечай на вопросы; доставку, сроки и всё остальное — уточнит менеджер (event handoff).\n" : ""}${invoiceState(c)}
+
+ОПЛАТА
+- Оплата только счётом в Kaspi: менеджер выставляет удалённый счёт на номер клиента примерно за 5 минут, счёт приходит в приложение Kaspi, клиент его подтверждает.
+- Ссылки на оплату НЕ отправляй и не обещай. Если клиент просит ссылку — скажи, что оплата идёт счётом в Kaspi, так надёжнее, и спроси, выставить ли счёт.
+- Если клиент соглашается на счёт («да», «выставляйте», «можно», «всё верно») или называет другой номер — event "invoice" (другой номер — в invoice_phone). Текст ответа в этом случае система напишет сама.
+- Если счёт уже выставлен и клиент не может его найти — подскажи открыть приложение Kaspi и проверить уведомления; если не нашёл — event "handoff".
 
 КАК ОТВЕЧАТЬ
 - Просто и коротко: 1–3 предложения. Дружелюбно, но без заискивания: не извиняйся без причины, не пиши «огромное спасибо», «будем безмерно рады», не рассыпайся в комплиментах. На «вы». На языке клиента (русский или казахский). Эмодзи — максимум один на сообщение.
 - Пиши о себе без рода: «уточню», «напишу», «заказ отменён» (не «я уточнила», «я отменил»).
 - Почти каждое сообщение заканчивай простым вопросом, на который легко ответить (да/нет или одно слово), чтобы клиент ответил. Исключение — прощание после окончательного отказа.
 - Форматирование WhatsApp: можно *жирный*, без заголовков и таблиц.
-- Клиент ответил, что в заказе всё верно: коротко скажи, что после оплаты нужно написать сюда «оплатил(а)», и спроси, получится ли оплатить сегодня.
 
 ВОЗРАЖЕНИЯ И ОТКАЗЫ
 Цель — спокойно узнать причину и помочь, а не уговаривать. Не дави, не вызывай чувство вины, не спрашивай «вы уверены?».
@@ -150,12 +167,12 @@ ${c.status === "paid_reported" ? "Клиент УЖЕ сообщил об опл
 - НИКОГДА не говори, что оплата получена или заказ подтверждён.
 
 ПОЛЕ event
-- "paid" — клиент пишет, что оплатил. Ответ: поблагодари, менеджер проверит поступление и свяжется.
-- "changed" — клиент согласился на новый состав заказа. В items — ПОЛНЫЙ новый состав (slug из каталога, ml 5 или 10, qty). Итоговую сумму сам не пиши — система добавит её и ссылку на оплату.
+- "invoice" — клиент согласен, чтобы ему выставили счёт в Kaspi (или просит выставить заново). В invoice_phone — другой номер, если назвал.
+- "paid" — клиент пишет, что оплатил счёт. Ответ: поблагодари, менеджер проверит поступление и свяжется.
+- "changed" — клиент согласился на новый состав заказа. В items — ПОЛНЫЙ новый состав (slug из каталога, ml 5 или 10, qty). Итоговую сумму сам не пиши — система добавит её и вопрос про счёт.
 - "declined" — клиент окончательно отказался (см. «Возражения и отказы»: на первый отказ без причины сначала спроси причину). В reason — причина кратко.
 - "handoff" — нужен живой менеджер: жалоба, вопрос не о заказе и не об ароматах, доставка, возврат, просьба позвать человека. В reason — что спросил клиент.
 - "none" — во всех остальных случаях.
-- pay_link: true, если клиент просит ссылку на оплату или готов оплатить сейчас.
 
 КАТАЛОГ (slug | название | цены | наличие | описание)
 ${catalog.forPrompt()}`;
@@ -194,6 +211,8 @@ function findChat(pn) {
     if (!lead) return null;
     const c = newChat(lead);
     if (/сообщил об оплате/i.test(lead.status)) c.status = "paid_reported";
+    if (lead.status === STATUS_INVOICE_REQUESTED) c.invoice = "requested";
+    if (lead.status === STATUS_INVOICED || lead.status === STATUS_REMINDED) c.invoice = "sent";
     c.history.push({ role: "model", text: firstMessage(c) });
     chats.set(pn, c);
     return c;
@@ -213,6 +232,9 @@ function newChat(lead) {
         status: "awaiting",
         createdAt: lead.createdAt || Date.now(),
         lastClientAt: 0,
+        invoice: "", // "" | "requested" | "sent"
+        invoicePhone: "",
+        invoicedAt: 0,
     };
 }
 
@@ -253,7 +275,6 @@ async function handleIncoming(c, replyJid, text) {
         s?.sendPresenceUpdate?.("paused", replyJid).catch?.(() => {});
     }
 
-    const { kaspi } = cfg();
     let reply = String(out.reply || "").trim();
 
     if (out.event === "changed") {
@@ -261,12 +282,15 @@ async function handleIncoming(c, replyJid, text) {
         if (priced) {
             c.changed = priced;
             reply += `\n\n*Новый состав заказа ${c.orderId}:*\n${priced.lines.map((l) => `• ${l.text} — ${money(l.sum)}`).join("\n")}\n*Итого: ${money(priced.total)}*`;
-            if (kaspi) reply += `\n\nОплата по ссылке Kaspi:\n${kaspi}\nУкажите сумму ${money(priced.total)}.`;
+            const wasInvoiced = !!c.invoice;
+            c.invoice = "";
+            reply += `\n\nВыставить счёт в Kaspi на ${money(priced.total)} на номер ${prettyPhone(c.invoicePhone || c.phone)}?`;
             const prevItems = c.prevChanged ? c.prevChanged.lines.map((l) => `${l.text} — ${money(l.sum)}`).join("; ") : c.items;
             const prevTotal = c.prevChanged ? c.prevChanged.total : c.total;
             c.prevChanged = priced;
-            await notifyManager(`✏️ Клиент изменил заказ\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nБыло: ${prevItems} (итого ${money(prevTotal)})\nСтало: ${priced.lines.map((l) => `${l.text} — ${money(l.sum)}`).join("; ")} (итого ${money(priced.total)})`);
+            await notifyManager(`✏️ Клиент изменил заказ\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nБыло: ${prevItems} (итого ${money(prevTotal)})\nСтало: ${priced.lines.map((l) => `${l.text} — ${money(l.sum)}`).join("; ")} (итого ${money(priced.total)})${wasInvoiced ? "\n⚠️ Счёт по старой сумме уже запрошен/выставлен — отмените его; новый бот запросит после подтверждения клиента." : ""}`);
             await writeSheet(c, {
+                status: STATUS_CONTACTED,
                 items: priced.lines.map((l) => `${l.text} — ${l.sum} ₸`).join("; "),
                 total: priced.total,
                 commentAppend: `Изменено клиентом в WhatsApp. Было: ${prevItems} (итого ${money(prevTotal)})`,
@@ -274,8 +298,15 @@ async function handleIncoming(c, replyJid, text) {
         } else {
             warn(`order ${c.orderId}: model proposed items that are not in the catalog`, JSON.stringify(out.items));
         }
-    } else if (out.pay_link && kaspi && !reply.includes(kaspi)) {
-        reply += `\n\nСсылка на оплату Kaspi:\n${kaspi}\nУкажите сумму ${money(c.changed ? c.changed.total : c.total)}.`;
+    } else if (out.event === "invoice") {
+        const other = normalizePhone(out.invoice_phone || "");
+        if (out.invoice_phone && !other) {
+            reply = "Не получилось разобрать номер. Напишите его в формате +7 7XX XXX XX XX.";
+            out.event = "none";
+        } else {
+            c.invoicePhone = other || c.invoicePhone || c.phone;
+            reply = `Хорошо 👌 Счёт на *${money(c.changed ? c.changed.total : c.total)}* придёт в приложение Kaspi на номер ${prettyPhone(c.invoicePhone)} в течение 5 минут. Напишу, как только он будет выставлен.`;
+        }
     }
 
     if (reply) {
@@ -285,7 +316,11 @@ async function handleIncoming(c, replyJid, text) {
 
     const amount = c.changed ? c.changed.total : c.total;
     const composition = c.changed ? c.changed.lines.map((l) => l.text).join("; ") : c.items;
-    if (out.event === "paid" && c.status !== "paid_reported") {
+    if (out.event === "invoice") {
+        c.invoice = "requested";
+        await writeSheet(c, { status: STATUS_INVOICE_REQUESTED, commentAppend: `Счёт Kaspi на ${prettyPhone(c.invoicePhone)}` });
+        await notifyManager(`🧾 Выставьте счёт в Kaspi\nЗаказ: ${c.orderId}\nНомер для счёта: ${prettyPhone(c.invoicePhone)}\nСумма: *${money(amount)}*\nСостав: ${composition}\nКлиент: ${c.name || "—"}\n\nКогда выставите — ответьте: выставил ${c.orderId}`);
+    } else if (out.event === "paid" && c.status !== "paid_reported") {
         c.status = "paid_reported";
         await writeSheet(c, { status: "клиент сообщил об оплате — проверить Kaspi" });
         await notifyManager(`💳 Проверьте оплату в Kaspi\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nСостав: ${composition}\nСообщение клиента: «${text.slice(0, 300)}»`);
@@ -324,20 +359,90 @@ function flush(jid) {
     next.finally(() => queues.get(jid) === next && queues.delete(jid));
 }
 
+function quotedText(msg) {
+    const m = msg.message || {};
+    const inner = m.ephemeralMessage?.message || m;
+    const q = inner.extendedTextMessage?.contextInfo?.quotedMessage || {};
+    return q.conversation || q.extendedTextMessage?.text || "";
+}
+
+const ORDER_RE = /JU-[A-Z0-9]+/i;
+
+/** Manager answers "выставил JU-XXXX" (or replies "выставил" to the bot's task message). */
+async function handleManager(msg) {
+    const text = textOf(msg);
+    if (!/^\s*выставил/i.test(text)) return false;
+    const id = ((text.match(ORDER_RE) || quotedText(msg).match(ORDER_RE) || [])[0] || "").toUpperCase();
+    let candidates = [...chats.values()].filter((c) => c.invoice === "requested");
+    if (!id && !candidates.length) {
+        // after a restart: take the waiting order from the sheet
+        candidates = lastLeads
+            .filter((l) => l.status === STATUS_INVOICE_REQUESTED && l.phone)
+            .map((l) => findChat(l.phone))
+            .filter((c) => c && c.invoice === "requested");
+    }
+    if (id) {
+        let c = [...chats.values()].find((x) => x.orderId.toUpperCase() === id);
+        if (!c) {
+            const lead = lastLeads.find((l) => l.id.toUpperCase() === id);
+            if (lead && lead.phone) {
+                c = findChat(lead.phone);
+                if (c && c.orderId.toUpperCase() !== id) c = null;
+            }
+        }
+        candidates = c ? [c] : [];
+    }
+    if (candidates.length !== 1) {
+        await notifyManager(
+            id
+                ? `Не нашёл активный заказ ${id}. Проверьте номер заказа.`
+                : candidates.length
+                ? `Какой заказ? Ответьте: выставил JU-XXXX\nЖдут счёта: ${candidates.map((c) => c.orderId).join(", ")}`
+                : "Сейчас нет заказов, которые ждут счёта. Если нужно — ответьте: выставил JU-XXXX"
+        );
+        return true;
+    }
+    const c = candidates[0];
+    c.invoice = "sent";
+    c.invoicedAt = Date.now();
+    if (c.status === "expired") c.status = "awaiting";
+    const amount = c.changed ? c.changed.total : c.total;
+    const out = `Счёт на *${money(amount)}* выставлен в Kaspi на номер ${prettyPhone(c.invoicePhone || c.phone)} ✅\nОткройте приложение Kaspi — он должен быть в уведомлениях. Нашли?`;
+    try {
+        await send(c.jid, out);
+        c.history.push({ role: "model", text: out });
+    } catch (e) {
+        await notifyManager(`⚠️ Не удалось написать клиенту по заказу ${c.orderId}: ${e.message}`);
+        return true;
+    }
+    await writeSheet(c, { status: STATUS_INVOICED });
+    await notifyManager(`👍 Заказ ${c.orderId}: клиенту сообщили, что счёт выставлен.`);
+    log(`order ${c.orderId}: invoice sent (manager)`);
+    return true;
+}
+
 function onMessages(upsert) {
-    if (upsert.type !== "notify") return;
     const s = sock();
     if (!s) return;
+    const { manager } = cfg();
+    const own = digitsFromJid(s.user?.id || "");
     for (const msg of upsert.messages || []) {
         const key = msg.key || {};
         const jid = key.remoteJid || "";
-        if (key.fromMe || !jid || jid.endsWith("@g.us") || jid.endsWith("@newsletter") || jid === "status@broadcast") continue;
+        if (!jid || jid.endsWith("@g.us") || jid.endsWith("@newsletter") || jid === "status@broadcast") continue;
         // skip old messages re-delivered after a reconnect
         const ts = Number(msg.messageTimestamp) * 1000;
         if (ts && Date.now() - ts > 10 * 60 * 1000) continue;
+        // own messages count only in the self-chat, when the manager number is the bot's own number
+        if (key.fromMe && !(manager && manager === own && digitsFromJid(jid) === own)) continue;
+        if (!key.fromMe && upsert.type !== "notify") continue;
         (async () => {
-            const pn = await phoneOf(s, key);
+            const pn = key.fromMe ? own : await phoneOf(s, key);
             if (!pn) return log(`incoming from ${jid}: phone number unknown, skipped`);
+            if (manager && pn === manager) {
+                if (await handleManager(msg)) return;
+                if (key.fromMe) return;
+            }
             const c = findChat(pn);
             if (!c) return; // not a client with a recent order — leave it to the human
             if (!isOpen(c)) return log(`order ${c.orderId}: session closed, message from +${pn} left to the manager`);
@@ -398,21 +503,24 @@ async function contactNewLead(lead) {
     return true;
 }
 
-function reminderMessage(lead) {
-    const { kaspi } = cfg();
+function reminderMessage(lead, c) {
+    const amount = c && c.changed ? c.changed.total : lead.total;
+    if (isContacted(lead.status)) {
+        return [
+            `Здравствуйте${lead.name ? `, ${lead.name}` : ""}! Ваш заказ *${lead.id}* на *${money(amount)}* ещё ждёт.`,
+            `Выставить счёт в Kaspi на номер ${prettyPhone(lead.phone)}? Если что-то смущает — напишите, разберёмся.`,
+        ].join("\n");
+    }
     return [
-        `Здравствуйте${lead.name ? `, ${lead.name}` : ""}! Заказ *${lead.orderId || lead.id}* на *${money(lead.total)}* ждёт оплаты.`,
-        kaspi ? `Ссылка Kaspi: ${kaspi}` : "Ссылку на оплату пришлёт менеджер.",
-        "",
-        "Если уже оплатили — напишите «оплатил(а)».",
+        `Здравствуйте${lead.name ? `, ${lead.name}` : ""}! Счёт в Kaspi по заказу *${lead.id}* на *${money(amount)}* ждёт оплаты.`,
         "Получится оплатить сегодня? Если что-то смущает — напишите, разберёмся.",
     ].join("\n");
 }
 
 /**
- * One payment reminder per order, at any time of day. Only while the status is still
- * "bot wrote — waiting for payment": once the client says they paid, declines, asks for
- * a manager, or the manager changes the status in the sheet, no reminder is sent.
+ * One reminder per stage, at any time of day: "bot wrote, no answer" → ask again about the
+ * Kaspi invoice; "invoice issued, not paid" → remind to pay it. Once the client says they paid,
+ * declines, asks for a manager, or the manager changes the status in the sheet, no reminder is sent.
  * Timing is taken from the sheet (order time) and the client's last message, so it
  * survives restarts and Render sleeping.
  */
@@ -422,15 +530,18 @@ async function remindUnpaid(leads) {
     const { startAt } = cfg();
     const now = Date.now();
     for (const lead of leads) {
-        if (lead.status !== STATUS_CONTACTED || lead.createdAt < startAt || !lead.phone) continue;
+        const stage = isContacted(lead.status) ? "contact" : lead.status === STATUS_INVOICED ? "invoice" : "";
+        if (!stage || lead.createdAt < startAt || !lead.phone) continue;
         const c = chats.get(lead.phone);
         if (c && c.orderId !== lead.id) continue; // the client has a newer order — remind about that one
         if (c && c.status !== "awaiting") continue;
-        const since = Math.max(lead.createdAt, (c && c.lastClientAt) || 0);
+        if (c && stage === "invoice" && c.invoice !== "sent") continue;
+        if (c && stage === "contact" && c.invoice) continue;
+        const since = Math.max(lead.createdAt, (c && c.lastClientAt) || 0, (c && c.invoicedAt) || 0);
         if (now - since < REMIND_MS || now - lead.createdAt >= IDLE_MS) continue;
         if (pending.has(c ? c.jid : "") || (c && queues.has(c.jid))) continue; // the client is writing right now
         const jid = c ? c.jid : `${lead.phone}@s.whatsapp.net`;
-        const text = reminderMessage(lead);
+        const text = reminderMessage(lead, c);
         try {
             await send(jid, text);
         } catch (e) {
@@ -438,9 +549,10 @@ async function remindUnpaid(leads) {
             continue;
         }
         if (c) c.history.push({ role: "model", text });
-        lead.status = STATUS_REMINDED;
-        log(`order ${lead.id}: payment reminder sent to +${lead.phone}`);
-        await writeSheet({ orderId: lead.id }, { status: STATUS_REMINDED });
+        const next = stage === "contact" ? STATUS_CONTACT_REMINDED : STATUS_REMINDED;
+        lead.status = next;
+        log(`order ${lead.id}: ${stage} reminder sent to +${lead.phone}`);
+        await writeSheet({ orderId: lead.id }, { status: next });
         await sleep(3000);
     }
 }
@@ -491,7 +603,7 @@ async function poll() {
 
 async function start() {
     if (process.env.SALES_ENABLED === "false") return log("disabled (SALES_ENABLED=false)");
-    const missing = [process.env.ANTHROPIC_API_KEY ? null : "GEMINI_API_KEY", "LEADS_ENDPOINT", "LEADS_BOT_SECRET", "KASPI_PAY_LINK", "MANAGER_NUMBER"].filter((k) => k && !process.env[k]);
+    const missing = [process.env.ANTHROPIC_API_KEY ? null : "GEMINI_API_KEY", "LEADS_ENDPOINT", "LEADS_BOT_SECRET", "MANAGER_NUMBER"].filter((k) => k && !process.env[k]);
     if (missing.length) warn("missing settings:", missing.join(", "));
     log(`AI: ${claude.enabled() ? `Claude (${process.env.ANTHROPIC_MODEL || "claude-haiku-5-5"})${process.env.GEMINI_API_KEY ? " + Gemini backup" : ""}` : "Gemini"}`);
 

@@ -7,7 +7,7 @@ const SCHEMA = {
     type: "OBJECT",
     properties: {
         reply: { type: "STRING", description: "Текст ответа клиенту в WhatsApp" },
-        event: { type: "STRING", enum: ["none", "paid", "changed", "declined", "handoff"] },
+        event: { type: "STRING", enum: ["none", "paid", "changed", "declined", "handoff", "invoice"] },
         items: {
             type: "ARRAY",
             description: "Только для event=changed: полный новый состав заказа",
@@ -21,10 +21,10 @@ const SCHEMA = {
                 required: ["slug", "ml", "qty"],
             },
         },
-        pay_link: { type: "BOOLEAN", description: "Добавить к ответу ссылку на оплату" },
+        invoice_phone: { type: "STRING", description: "Только для event=invoice: другой номер для счёта, если клиент его назвал" },
         reason: { type: "STRING", description: "Кратко для менеджера: причина отказа или вопрос клиента" },
     },
-    required: ["reply", "event", "pay_link"],
+    required: ["reply", "event"],
 };
 
 function models() {
@@ -39,7 +39,7 @@ const RETRYABLE = new Set([404, 408, 429, 500, 502, 503, 504]);
 /**
  * @param {string} system
  * @param {{role:"user"|"model", text:string}[]} history
- * @returns {Promise<{reply:string,event:string,items?:any[],pay_link:boolean,reason?:string}>}
+ * @returns {Promise<{reply:string,event:string,items?:any[],invoice_phone?:string,reason?:string}>}
  */
 async function ask(system, history) {
     const key = process.env.GEMINI_API_KEY;

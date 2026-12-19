@@ -23,6 +23,9 @@ const SCHEMA = {
         },
         invoice_phone: { type: "STRING", description: "Только для event=invoice: другой номер для счёта, если клиент его назвал" },
         reason: { type: "STRING", description: "Кратко для менеджера: причина отказа или вопрос клиента" },
+        delivery_city: { type: "STRING", description: "Город доставки, как только клиент его назвал (Алматы, Астана…). «самовывоз» — если заберёт сам." },
+        delivery_address: { type: "STRING", description: "Адрес доставки целиком, как только клиент его написал (улица, дом, квартира/подъезд/этаж)" },
+        recipient: { type: "STRING", description: "ФИО получателя, если клиент его написал" },
     },
     required: ["reply", "event"],
 };

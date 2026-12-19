@@ -59,8 +59,9 @@ const availabilityRu = (a) =>
     a === "in_stock" ? "в наличии" : a === "preorder" || a === "backorder" ? "предзаказ" : "нет в наличии";
 
 function forPrompt() {
-    return [...products.values()]
-        .map((p) =>
+    const all = [...products.values()];
+    const out = all.filter((p) => p.availability === "out_of_stock");
+    const line = (p) =>
             [
                 p.slug,
                 p.title,
@@ -68,9 +69,14 @@ function forPrompt() {
                 p.price10 ? `10 мл ${p.price10} ₸` : null,
                 availabilityRu(p.availability),
                 p.desc,
-            ].filter(Boolean).join(" | ")
-        )
-        .join("\n");
+            ].filter(Boolean).join(" | ");
+    return [
+        "В НАЛИЧИИ — предлагать и добавлять в заказ можно только эти:",
+        all.filter((p) => p.availability !== "out_of_stock").map(line).join("\n"),
+        "",
+        "НЕТ В НАЛИЧИИ — не предлагай и не добавляй в заказ. Если клиент спросит — скажи, что сейчас нет, и предложи похожий из списка «В наличии»:",
+        out.length ? out.map((p) => `${p.slug} | ${p.title}`).join("\n") : "(всё в наличии)",
+    ].join("\n");
 }
 
 /** Validates items chosen by the model and prices them from the catalog. */

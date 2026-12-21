@@ -28,6 +28,7 @@ const isPickup = (city) => /самовывоз|заберу|сам заберу/
 const SHOP_FULL_ADDRESS = process.env.SHOP_FULL_ADDRESS || "г. Алматы, ул. Досмухамедова, 52";
 const SHOP_2GIS = process.env.SHOP_2GIS_LINK || "https://go.2gis.com/j7iij";
 const SHOP_HOURS = process.env.SHOP_HOURS || "до 23:00";
+const ASKS_LOCATION = /где\s+(вы|вас|находит|ваш|магазин|забрать|можно\s+забрать)|ваш\s+адрес|адрес\s+(магазин|ваш)|как\s+(к\s+вам\s+)?(доехать|добраться|проехать|найти)|локаци|геолокац|2\s?гис|2gis|қайдасыз|мекенжай/i;
 /** Address block the bot sends when the client comes to the shop. */
 const shopAddressLines = () => `📍 ${SHOP_FULL_ADDRESS}\nРаботаем ${SHOP_HOURS}\n2ГИС: ${SHOP_2GIS}`;
 function deliveryText(c) {
@@ -416,6 +417,8 @@ async function handleIncoming(c, replyJid, text) {
         }
     }
 
+    // "where are you?" — the shop address and the 2GIS link always go with the answer
+    if (reply && !reply.includes(SHOP_2GIS) && ASKS_LOCATION.test(text)) reply += /Досмухамедова/i.test(reply) ? `\n\n2ГИС: ${SHOP_2GIS}` : `\n\n${shopAddressLines()}`;
     if (/курьер|30–90|30-90/i.test(reply)) c.deliveryPitched = true;
     if (reply) {
         await send(replyJid, reply);

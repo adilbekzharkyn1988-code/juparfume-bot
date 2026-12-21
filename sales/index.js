@@ -199,7 +199,8 @@ ${deliveryState(c)}
 - Клиент просто спрашивает, где магазин (без решения ехать) — дай адрес ${SHOP_FULL_ADDRESS} и ссылку 2ГИС ${SHOP_2GIS}, event "none".
 
 ВОЗРАЖЕНИЯ И ОТКАЗЫ
-Возвращать и дорабатывать клиента — ТОЛЬКО если он отказывается покупать вообще. Если он покупает, но по-другому (приедет сам, другой номер, позже) — это не отказ, помоги именно так.
+Возвращать и дорабатывать клиента — ТОЛЬКО если он отказывается покупать вообще.
+- Быстрая доставка как плюс: при первом отказе (когда спрашиваешь причину) можно одной короткой фразой упомянуть доставку — по Алматы курьер привозит за 30–90 минут после оплаты${(c.changed ? c.changed.total : c.total) >= FREE_DELIVERY_FROM ? ", и для этого заказа доставка бесплатная" : ""}. Только если клиент в Алматы или город не известен, один раз за диалог, без нажима и без вопроса «может, всё-таки доставим?». ${c.deliveryPitched ? "Про доставку клиенту УЖЕ говорили — больше не упоминай. " : ""}После окончательного или резкого отказа — не упоминай. Если он покупает, но по-другому (приедет сам, другой номер, позже) — это не отказ, помоги именно так.
 Цель — спокойно узнать причину и помочь, а не уговаривать. Не дави, не вызывай чувство вины, не спрашивай «вы уверены?».
 - Первый отказ без причины («передумал», «не надо», «отмените»): не отменяй сразу, один раз спроси причину. Пример: «Хорошо. Подскажите, что смутило — цена или сам аромат?» event "none".
 - Дорого / хочет меньший объём: скажи, что уточнишь, можно ли заказать меньший объём, и напишешь. Спроси, какой бюджет комфортный. Сам меньший объём и цену НЕ предлагай. event "handoff", reason: «просит меньший объём, бюджет: …» (если назвал).
@@ -386,6 +387,13 @@ async function handleIncoming(c, replyJid, text) {
     } else if (out.event === "visit") {
         // the model writes the warm part; the exact address and the 2GIS link always come from here
         if (!reply.includes(SHOP_2GIS)) reply = `${reply || "Будем ждать вас 🙂"}\n\n${shopAddressLines()}`;
+        // one soft line about courier delivery as a plus, never repeated
+        if (!c.deliveryPitched && (!c.delivery.city || isAlmaty(c.delivery.city) || isPickup(c.delivery.city))) {
+            c.deliveryPitched = true;
+            const sum = c.changed ? c.changed.total : c.total;
+            const time = c.delivery.eta ? `примерно за ${c.delivery.eta} минут` : "за 30–90 минут";
+            reply += `\n\nЕсли не получится заехать — курьер привезёт по Алматы ${time} после оплаты${sum >= FREE_DELIVERY_FROM ? ", и доставка для этого заказа бесплатная" : ""}.`;
+        }
     }
 
     // Delivery details the client gave; Almaty addresses get an approximate courier time.
@@ -408,6 +416,7 @@ async function handleIncoming(c, replyJid, text) {
         }
     }
 
+    if (/курьер|30–90|30-90/i.test(reply)) c.deliveryPitched = true;
     if (reply) {
         await send(replyJid, reply);
         c.history.push({ role: "model", text: reply });

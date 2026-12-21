@@ -25,6 +25,12 @@ function almatyNow() {
 }
 const isAlmaty = (city) => /алмат|almaty|алматы/i.test(String(city || ""));
 const isPickup = (city) => /самовывоз|заберу|сам заберу/i.test(String(city || ""));
+const SHOP_FULL_ADDRESS = process.env.SHOP_FULL_ADDRESS || "г. Алматы, ул. Досмухамедова, 52";
+const SHOP_2GIS = process.env.SHOP_2GIS_LINK || "https://go.2gis.com/j7iij";
+const SHOP_HOURS = process.env.SHOP_HOURS || "до 23:00";
+const ASKS_LOCATION = /где\s+(вы|вас|находит|ваш|магазин|забрать|можно\s+забрать)|ваш\s+адрес|адрес\s+(магазин|ваш)|как\s+(к\s+вам\s+)?(доехать|добраться|проехать|найти)|локаци|геолокац|2\s?гис|2gis|қайдасыз|мекенжай/i;
+/** Address block the bot sends when the client comes to the shop. */
+const shopAddressLines = () => `📍 ${SHOP_FULL_ADDRESS}\nРаботаем ${SHOP_HOURS}\n2ГИС: ${SHOP_2GIS}`;
 function deliveryText(c) {
     const d = c.delivery;
     if (!d.city && !d.address) return "";
@@ -78,6 +84,8 @@ const STATUS_INVOICE_REQUESTED = "клиент согласен на счёт �
 const STATUS_INVOICED = "счёт Kaspi выставлен — ждёт оплаты";
 // Status after the payment reminder.
 const STATUS_REMINDED = "бот напомнил об оплате — ждёт оплаты";
+// Client will come to the shop and buy on the spot: no invoice, no reminders.
+const STATUS_VISIT = "клиент приедет в магазин — оплата на месте";
 const isContacted = (st) => st === STATUS_CONTACTED || st === STATUS_CONTACTED_OLD;
 const REMIND_MS = (Number(process.env.REMIND_HOURS) || 3) * HOUR;
 const untouched = (status) => /^(|new|ждёт оплаты — проверить kaspi)$/i.test(String(status || "").trim());
@@ -162,7 +170,7 @@ function systemPrompt(c) {
 Состав: ${c.items}
 Сумма к оплате: ${c.total} ₸
 ${c.changed ? `Клиент уже согласовал новый состав: ${c.changed.lines.map((l) => l.text).join("; ")}, сумма ${c.changed.total} ₸.` : ""}
-${c.status === "paid_reported" ? "Клиент УЖЕ сообщил об оплате, менеджер проверяет поступление. Больше ничего не предлагай и не продавай: только вежливо отвечай на вопросы (о доставке — по разделу «Доставка»), остальное уточнит менеджер (event handoff).\n" : ""}${invoiceState(c)}
+${c.status === "visit" ? `Клиент УЖЕ решил приехать в магазин и купить/оплатить на месте — адрес и ссылку 2ГИС ему отправили. Счёт Kaspi, доставку, адрес доставки и добор до бесплатной доставки больше НЕ предлагай. Отвечай на вопросы по контексту (как доехать, до скольки работаем, есть ли аромат). Если снова спросит адрес — дай: ${SHOP_FULL_ADDRESS}, 2ГИС: ${SHOP_2GIS}. Если передумал ехать и хочет доставку или счёт — тогда помоги с этим.\n` : ""}${c.status === "paid_reported" ?"Клиент УЖЕ сообщил об оплате, менеджер проверяет поступление. Больше ничего не предлагай и не продавай: только вежливо отвечай на вопросы (о доставке — по разделу «Доставка»), остальное уточнит менеджер (event handoff).\n" : ""}${invoiceState(c)}
 ${deliveryState(c)}
 
 ОПЛАТА
@@ -179,14 +187,21 @@ ${deliveryState(c)}
 
 ПРОДАЖА
 Твоя цель — чтобы заказ был оплачен и доставлен, а клиент остался доволен. Веди к следующему шагу, но без давления.
-- Каждое сообщение двигает заказ дальше: согласие на счёт → город и адрес → оплата. Ответил на вопрос — в конце верни к этому шагу («Выставить счёт?», «Куда доставить?», «Получилось оплатить?»).
+- Каждое сообщение двигает заказ дальше: согласие на счёт → город и адрес → оплата (если клиент не решил приехать в магазин сам — тогда шаг один: «будем ждать»). Ответил на вопрос — в конце верни к этому шагу («Выставить счёт?», «Куда доставить?», «Получилось оплатить?»).
 - Подчёркивай плюсы, когда они к месту: быстрая доставка по Алматы, бесплатная доставка от ${money(FREE_DELIVERY_FROM)}, оригинал из флакона, подарочная упаковка у наборов.
 - Если до бесплатной доставки не хватает немного (до ~10 000 ₸) — один раз за диалог предложи добавить аромат, чтобы доставка стала бесплатной: 1–2 недорогих варианта из каталога в наличии, похожих по характеру на заказ, с ценой из каталога. Цена варианта — не меньше суммы, которой не хватает, и не больше ${money(UPSELL_MAX)}; из подходящих выбирай самые дешёвые (обычно 5 мл). Дорогие ароматы для этого не предлагай. Начинай с выгоды для клиента, а не с недостачи. Пример (аромат и цену бери из каталога): «Кстати, доставку можно получить бесплатно — до неё не хватает 4 000 ₸. Можно добавить [аромат] 5 мл за [цена]: он тоже тёплый и пряный, хорошо дополнит заказ. Добавить?» Если клиент не хочет — больше не предлагай.
 - Пиши живо, как человек в переписке, а не как шаблон или канцелярия. Не начинай с сухих фактов («Не хватает…», «Сообщаем…», «Ваш заказ принят»). Сначала то, что важно и приятно клиенту, потом детали. Не повторяй одни и те же фразы от сообщения к сообщению.
 - Если клиент сомневается или спрашивает об аромате — помоги выбрать (ноты, характер, на какой случай), а затем верни к оформлению.
 - Не придумывай срочность («осталось 2 штуки», «только сегодня»), не дави и не повторяй одно предложение дважды.
 
+ЧИТАЙ КОНТЕКСТ
+- Отвечай на то, что клиент написал сейчас, с учётом всей переписки. Не гони по шаблону «счёт → адрес → оплата», если клиент уже выбрал другой путь.
+- Клиент хочет приехать в магазин и купить/оплатить на месте («приеду», «подъеду сам», «куплю на месте», «оплачу в магазине», «где вы находитесь?» с намерением приехать) — это НЕ отказ. Не отговаривай, не предлагай счёт Kaspi, доставку и добавить аромат. event "visit". Ответ: коротко и тепло — будем ждать; можно спросить, во сколько примерно подъедет. Адрес и ссылку 2ГИС система добавит сама — в reply их не пиши.
+- Клиент просто спрашивает, где магазин (без решения ехать) — дай адрес ${SHOP_FULL_ADDRESS} и ссылку 2ГИС ${SHOP_2GIS}, event "none".
+
 ВОЗРАЖЕНИЯ И ОТКАЗЫ
+Возвращать и дорабатывать клиента — ТОЛЬКО если он отказывается покупать вообще.
+${c.delivery.eta && !c.deliveryPitched ? `- Быстрая доставка как плюс: клиент раньше указал адрес, курьер довезёт до него примерно за ${c.delivery.eta} минут после оплаты${(c.changed ? c.changed.total : c.total) >= FREE_DELIVERY_FROM ? ", и доставка для этого заказа бесплатная" : ""}. При первом отказе (когда спрашиваешь причину) можно одной короткой фразой сказать об этом, если к месту. Один раз, без нажима и без вопроса «может, всё-таки доставим?». После окончательного или резкого отказа — не упоминай.\n` : "- Время доставки при отказе не называй (адрес клиента не известен).\n"}- Если он покупает, но по-другому (приедет сам, другой номер, позже) — это не отказ, помоги именно так.
 Цель — спокойно узнать причину и помочь, а не уговаривать. Не дави, не вызывай чувство вины, не спрашивай «вы уверены?».
 - Первый отказ без причины («передумал», «не надо», «отмените»): не отменяй сразу, один раз спроси причину. Пример: «Хорошо. Подскажите, что смутило — цена или сам аромат?» event "none".
 - Дорого / хочет меньший объём: скажи, что уточнишь, можно ли заказать меньший объём, и напишешь. Спроси, какой бюджет комфортный. Сам меньший объём и цену НЕ предлагай. event "handoff", reason: «просит меньший объём, бюджет: …» (если назвал).
@@ -211,7 +226,7 @@ ${deliveryState(c)}
 Магазин в Алматы, ул. Досмухамедова, 52. Отправляем после оплаты.
 Стоимость: ${freeDeliveryLine(c)}
 - Алматы: курьер Яндекс Доставки или InDrive (кто первым откликнется). Доставка примерно 30–90 минут после оплаты, зависит от адреса. Доставляем в любое время суток, и ночью тоже — сразу после оплаты. Точное время по адресу посчитает система: сам минуты не называй. Платная доставка — по тарифу Яндекс Доставки, оплачивается отдельно от счёта за заказ; точную сумму не называй, её скажет менеджер.
-- Самовывоз: ул. Досмухамедова, 52, Алматы, до 23:00.
+- Самовывоз / покупка в магазине: ${SHOP_FULL_ADDRESS}, ${SHOP_HOURS}. Ссылка 2ГИС: ${SHOP_2GIS} — давай её каждый раз, когда называешь адрес магазина. Можно оплатить заранее счётом и забрать, а можно приехать и купить на месте (event "visit").
 - Другие города Казахстана: отправляем любой службой, которая есть в городе; срок до 2 дней, зависит от удалённости и службы (точный срок — по данным службы, сам дни не обещай). Платную доставку клиент оплачивает отдельно от заказа, по тарифу службы. Заказ, оплаченный после 22:00, уходит на следующий день; иногда — в тот же вечер попутной машиной, если она найдётся в Яндексе или InDrive (не обещай). Трек-номер присылает менеджер после отправки.
 - Страны СНГ: отправляем, если открыты границы. Бесплатная доставка на СНГ не распространяется. Стоимость и сроки уточнит менеджер (event "handoff").
 - Можно доставить в подарок другому человеку — нужны его ФИО, адрес и телефон.
@@ -228,6 +243,7 @@ ${deliveryState(c)}
 - "changed" — клиент согласился на новый состав заказа. В items — ПОЛНЫЙ новый состав (slug из каталога, ml 5 или 10, qty). Итоговую сумму сам не пиши — система добавит её и вопрос про счёт.
 - "declined" — клиент окончательно отказался (см. «Возражения и отказы»: на первый отказ без причины сначала спроси причину). В reason — причина кратко.
 - "handoff" — нужен живой менеджер: жалоба, вопрос не о заказе и не об ароматах, вопрос о доставке, на который нет ответа в разделе «Доставка», возврат, просьба позвать человека. В reason — что спросил клиент.
+- "visit" — клиент решил приехать в магазин и купить/оплатить на месте. Счёт не предлагай; адрес и 2ГИС добавит система.
 - "none" — во всех остальных случаях.
 
 КАТАЛОГ (slug | название | цены | наличие | описание)
@@ -267,6 +283,7 @@ function findChat(pn) {
     if (!lead) return null;
     const c = newChat(lead);
     if (/сообщил об оплате/i.test(lead.status)) c.status = "paid_reported";
+    if (lead.status === STATUS_VISIT) c.status = "visit";
     if (lead.status === STATUS_INVOICE_REQUESTED) c.invoice = "requested";
     if (lead.status === STATUS_INVOICED || lead.status === STATUS_REMINDED) c.invoice = "sent";
     c.history.push({ role: "model", text: firstMessage(c) });
@@ -361,11 +378,22 @@ async function handleIncoming(c, replyJid, text) {
             reply = "Не получилось разобрать номер. Напишите его в формате +7 7XX XXX XX XX.";
             out.event = "none";
         } else {
+            if (c.status === "visit") c.status = "awaiting"; // changed their mind: invoice after all
             c.invoicePhone = other || c.invoicePhone || c.phone;
             const sum = c.changed ? c.changed.total : c.total;
             const paidDelivery = sum < FREE_DELIVERY_FROM && !isPickup(c.delivery.city);
             reply = `Хорошо 👌 Счёт на *${money(sum)}* придёт в приложение Kaspi на номер ${prettyPhone(c.invoicePhone)} в течение 5 минут. Напишу, как только он будет выставлен.${paidDelivery ? " Доставка оплачивается отдельно курьеру." : ""}`;
             if (!c.delivery.city && !c.delivery.address) reply += "\n\nА куда доставить — по Алматы или в другой город?";
+        }
+    } else if (out.event === "visit") {
+        // the model writes the warm part; the exact address and the 2GIS link always come from here
+        if (!reply.includes(SHOP_2GIS)) reply = `${reply || "Будем ждать вас 🙂"}\n\n${shopAddressLines()}`;
+        // one soft line about courier delivery as a plus, never repeated
+        // only when the client gave an address earlier and the courier time to it is known
+        if (!c.deliveryPitched && c.delivery.eta) {
+            c.deliveryPitched = true;
+            const sum = c.changed ? c.changed.total : c.total;
+            reply += `\n\nЕсли не получится заехать — курьер привезёт на ваш адрес примерно за ${c.delivery.eta} минут после оплаты${sum >= FREE_DELIVERY_FROM ? ", и доставка для этого заказа бесплатная" : ""}.`;
         }
     }
 
@@ -389,6 +417,9 @@ async function handleIncoming(c, replyJid, text) {
         }
     }
 
+    // "where are you?" — the shop address and the 2GIS link always go with the answer
+    if (reply && !reply.includes(SHOP_2GIS) && ASKS_LOCATION.test(text)) reply += /Досмухамедова/i.test(reply) ? `\n\n2ГИС: ${SHOP_2GIS}` : `\n\n${shopAddressLines()}`;
+    if (/курьер|30–90|30-90/i.test(reply)) c.deliveryPitched = true;
     if (reply) {
         await send(replyJid, reply);
         c.history.push({ role: "model", text: reply });
@@ -397,7 +428,7 @@ async function handleIncoming(c, replyJid, text) {
     const amount = c.changed ? c.changed.total : c.total;
     const composition = c.changed ? c.changed.lines.map((l) => l.text).join("; ") : c.items;
     const dt = deliveryText(c);
-    if (dt && dt !== d.sentToManager && (d.address || isPickup(d.city)) && out.event !== "invoice") {
+    if (dt && dt !== d.sentToManager && (d.address || isPickup(d.city)) && out.event !== "invoice" && out.event !== "visit" && c.status !== "visit") {
         d.sentToManager = dt;
         await writeSheet(c, { commentAppend: `Доставка: ${dt.replace(/\n/g, "; ")}` });
         await notifyManager(`📦 Доставка\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\n${dt}${amount >= FREE_DELIVERY_FROM && (isAlmaty(d.city) || !isPickup(d.city)) ? "\nДоставка бесплатная (заказ от " + money(FREE_DELIVERY_FROM) + ")" : ""}`);
@@ -407,6 +438,12 @@ async function handleIncoming(c, replyJid, text) {
         await writeSheet(c, { status: STATUS_INVOICE_REQUESTED, commentAppend: `Счёт Kaspi на ${prettyPhone(c.invoicePhone)}` });
         await notifyManager(`🧾 Выставьте счёт в Kaspi\nЗаказ: ${c.orderId}\nНомер для счёта: ${prettyPhone(c.invoicePhone)}\nСумма: *${money(amount)}*\nСостав: ${composition}\nКлиент: ${c.name || "—"}${dt ? `\n${dt}` : ""}\n\nКогда выставите — ответьте: выставил ${c.orderId}`);
         if (dt && (d.address || isPickup(d.city))) d.sentToManager = dt;
+    } else if (out.event === "visit" && c.status !== "visit") {
+        const hadInvoice = c.invoice;
+        c.status = "visit";
+        c.invoice = "";
+        await writeSheet(c, { status: STATUS_VISIT, commentAppend: "Клиент приедет в магазин, оплата на месте" });
+        await notifyManager(`🏬 Клиент приедет в магазин\nЗаказ: ${c.orderId}\nКлиент: ${c.name || "—"}, +${c.phone}\nСумма: ${money(amount)}\nСостав: ${composition}\nСообщение клиента: «${text.slice(0, 300)}»\nОтложите ароматы. Адрес и 2ГИС клиенту отправлены.${hadInvoice ? "\n⚠️ Счёт Kaspi был запрошен/выставлен — отмените его." : ""}`);
     } else if (out.event === "paid" && c.status !== "paid_reported") {
         c.status = "paid_reported";
         await writeSheet(c, { status: "клиент сообщил об оплате — проверить Kaspi" });

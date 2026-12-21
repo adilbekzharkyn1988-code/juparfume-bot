@@ -12,7 +12,7 @@ const TOOL = {
         type: "object",
         properties: {
             reply: { type: "string", description: "Текст ответа клиенту в WhatsApp" },
-            event: { type: "string", enum: ["none", "paid", "changed", "declined", "handoff", "invoice"] },
+            event: { type: "string", enum: ["none", "paid", "changed", "declined", "handoff", "invoice", "visit"] },
             items: {
                 type: "array",
                 description: "Только для event=changed: полный новый состав заказа",

@@ -7,7 +7,7 @@ const SCHEMA = {
     type: "OBJECT",
     properties: {
         reply: { type: "STRING", description: "Текст ответа клиенту в WhatsApp" },
-        event: { type: "STRING", enum: ["none", "paid", "changed", "declined", "handoff", "invoice"] },
+        event: { type: "STRING", enum: ["none", "paid", "changed", "declined", "handoff", "invoice", "visit"] },
         items: {
             type: "ARRAY",
             description: "Только для event=changed: полный новый состав заказа",
